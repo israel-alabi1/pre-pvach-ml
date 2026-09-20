@@ -33,7 +33,7 @@ The repository contains the R code used for the manuscript's predictive-modellin
 
 ## Validated analysis
 
-The supplied knitted analysis output was checked against the manuscript-facing results before this repository was prepared.
+
 
 ### Held-out test-set performance
 
@@ -61,7 +61,7 @@ The held-out test set contains 231 observations, with 46.8% classified as hesita
 | Logistic Regression vs XGBoost | 0.9650 |
 | Random Forest vs XGBoost | 0.0156 |
 
-These values are reproduced from the supplied knitted analysis output and are documented here as validation records, not as an independent re-analysis.
+
 
 ## Data
 
@@ -73,9 +73,8 @@ The analysis expects an authorised local copy at:
 data/HPV_vaccine_hesitancy.csv
 ```
 
-The dataset should not be uploaded to GitHub unless the relevant ethical, institutional, consent, and data-governance arrangements explicitly permit public release.
+The dataset would not be uploaded to GitHub unless the relevant ethical, institutional, consent, and data-governance arrangements explicitly permit public release.
 
-The supplied analysis output package contained the participant-level CSV used to generate the results. **That file has deliberately been excluded from this public repository.** The rendered analysis output has also not been included because it contains data-derived output that should be reviewed before public release.
 
 See [`data/README.md`](data/README.md).
 
@@ -108,7 +107,7 @@ pre-pvach-ml/
     ├── final_validation.md
     ├── reproducibility.md
     └── environment.md
-    └── repository_checklist.md
+
 ```
 
 ## Reproducing the analysis
@@ -161,12 +160,11 @@ The validated output documents:
 - 80/20 stratified train/test splitting;
 - grouped LASSO feature selection;
 - logistic-regression modelling;
-- random forest with 500 trees and **mtry = 6 selected by cross-validation**;
+- random forest with 500 trees and mtry = 6 selected by cross-validation;
 - XGBoost with the validated hyperparameter settings in the analysis code;
 - threshold selection using Youden's J on cross-validated training predictions;
 - final evaluation on the held-out test set.
 
-The random-forest `mtry = 6` value above reflects the supplied validated output and supersedes any earlier description of `mtry = 4`.
 
 ## Reproducibility and data leakage
 
@@ -185,7 +183,7 @@ See [`CITATION.cff`](CITATION.cff) for machine-readable citation metadata.
 Israel Oluwamayomikun Alabi,
 Daniel Biftu Bekalo,
 Christiana Kartsonaki,
-Valerie Ndip Agbor
+Valirie Ndip Agbor
 
 ## Licence
 

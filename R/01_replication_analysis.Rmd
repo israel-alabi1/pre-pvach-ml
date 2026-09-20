@@ -1,0 +1,1367 @@
+---
+title: "Predicting parental Human papillomavirus vaccine hesitancy: development and internal validation of machine learning models"
+author: "Alabi, I. O.,  Bekalo, D. B., Kartsonaki, C., & Agbor, V. N."
+date: "(2026)"
+output: github_document
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+
+```{r repository-setup, include=FALSE}
+# Reproducibility settings
+set.seed(123)
+
+# Create output directories if they do not already exist.
+dir.create("figures", showWarnings = FALSE)
+dir.create("results", showWarnings = FALSE)
+
+# Record the computational environment at the end of the document.
+options(width = 100)
+```
+
+## LOAD PACKAGES
+
+```{r package}
+library(readr)
+library(dplyr)
+library(tidyr)
+library(skimr)
+library(car)
+library(gtsummary)
+library(mice)
+library(caret)
+library(pROC)
+library(grpreg)
+library(randomForest)
+library(xgboost)
+library(SHAPforxgboost)
+library(shapviz)
+library(ggplot2)
+library(viridis)
+library(patchwork)
+library(data.table)
+library(magrittr)
+library(forcats)
+library(detectseparation)
+library(logistf)
+library(binom)
+library(MASS)
+```
+
+## Variable relabeling
+
+```{r relabel-helper}
+var_labels <- c(
+  insufficient_vacc_info = "Insufficient vaccine information",
+  thinks_vax_safe        = "Perceived vaccine safety",
+  trust_moh              = "Trust in Ministry of Health",
+  trust_vax_comps        = "Trust in vaccine companies",
+  heard_of_hpv           = "Knowledge: Heard of HPV",
+  knows_cc_vax_exist     = "Awareness of HPV vaccine",
+  leaders_support_vax    = "Perceived leader support",
+  chronic_d              = "Chronic disease status",
+  concern_adverse_rx     = "Concern about adverse reactions",
+  other_parents_vax      = "Other parents vaccinate",
+  knows_cc_case          = "Knows a CC case",
+  religion               = "Religion",
+  marital_status         = "Marital Status",
+  n_child                = "Number of Children",
+  heard_of_cc            = "Knowledge: Heard of CC",
+  age_years              = "Age (years)"
+)
+
+relabel_vars <- function(x, lookup = var_labels) {
+  out <- x
+  for (pat in names(lookup)) {
+    hit <- grepl(paste0("^", pat), x)
+    if (!any(hit)) next
+      suffix <- sub(paste0("^", pat), "", x[hit])
+    out[hit] <- ifelse(suffix == "", lookup[[pat]], paste0(lookup[[pat]], ": ", suffix))
+  }
+  out
+}
+```
+
+## DATA LOADING & INITIAL INSPECTION
+
+> **Data access:** The participant-level dataset is not included in this public repository.
+> An authorised local copy of `HPV_vaccine_hesitancy.csv` is required to run the analysis.
+> Place the file in `data/HPV_vaccine_hesitancy.csv`. Do not commit participant-level data.
+
+
+> **Data access note:** The participant-level dataset is not included in this public repository.
+> To run the analysis, an authorised copy of `HPV_vaccine_hesitancy.csv` must be placed in
+> the `data/` directory. Do not commit participant-level data or other restricted research
+> information to this repository.
+
+
+```{r data}
+data <- read_csv(file.path("data", "HPV_vaccine_hesitancy.csv"))
+str(data)
+head(data)
+```
+
+```{r}
+# Convert character columns to factors
+data <- data %>%
+  dplyr::mutate(across(where(is.character), as.factor))
+
+stopifnot(all(unique(na.omit(as.character(data$hesitancy))) %in% c("No", "Yes")))
+data$hesitancy <- factor(as.character(data$hesitancy), levels = c("No", "Yes"))
+```
+
+## DATA CLEANING
+
+### Drop leakage / redundant variables
+```{r}
+data <- data %>%
+  dplyr::select(-accept_hpvvax_for_child, -has_hpvvax_child,
+                -age10, -n_child5, -n_child_18,
+                -barriers_to_accept, -state_badinfo)
+```
+
+### Remove duplicates
+```{r}
+cat("Duplicates found:", sum(duplicated(data)), "\n")
+data <- data %>% distinct()
+```
+
+## MISSING DATA
+
+```{r}
+colSums(is.na(data))
+
+# Complete case analysis
+data <- data %>%
+  tidyr::drop_na()
+```
+
+
+## TRAIN / TEST SPLIT
+
+```{r}
+set.seed(123)
+
+# Stratified split
+train_idx <- createDataPartition(data$hesitancy, p = 0.80, list = FALSE)
+
+train_data <- data[ train_idx, ]
+test_data  <- data[-train_idx, ]
+
+cat("Train prevalence:\n"); print(prop.table(table(train_data$hesitancy)))
+cat("Test  prevalence:\n"); print(prop.table(table(test_data$hesitancy)))
+```
+
+## MULTICOLLINEARITY CHECK (fit on TRAIN only)
+
+```{r}
+model_full <- glm(hesitancy ~ ., data = train_data, family = binomial)
+alias(model_full)
+```
+
+### Remove aliased coefficients (from both train and test)
+```{r}
+train_data <- train_data %>% dplyr::select(-is_cc_severe, -hpv_causes_cc)
+test_data  <- test_data  %>% dplyr::select(-is_cc_severe, -hpv_causes_cc)
+```
+
+### Re-fit and check Generalised VIF (TRAIN only)
+```{r}
+model_full2 <- glm(hesitancy ~ ., data = train_data, family = binomial)
+vif(model_full2)
+```
+
+
+## VARIABLE RECODING / FEATURE ENGINEERING
+
+```{r}
+recode_features <- function(df) {
+  df %>%
+    mutate(
+      # Marital Status
+      marital_status = case_when(
+        marital_status %in% c("Married", "Cohabitation") ~ "Married/Cohabiting",
+        marital_status == "Single"                        ~ "Single",
+        marital_status %in% c("Divorced", "Widow/Widower") ~ "Divorced/Widowed",
+        TRUE ~ as.character(marital_status)
+      ),
+      # Education
+      education = case_when(
+        education %in% c("No formal", "Primary") ~ "No-formal/Primary",
+        TRUE ~ as.character(education)
+      ),
+      # Religion
+      religion = case_when(
+        religion %in% c("Islam", "None") ~ "Other",
+        TRUE ~ as.character(religion)
+      ),
+      # Vaccine-knowledge variables
+      knows_cc_vax_exist = case_when(
+        knows_cc_vax_exist == "Not sure" ~ "No",
+        TRUE ~ as.character(knows_cc_vax_exist)
+      ),
+      knows_where_get_hpvvax = case_when(
+        knows_where_get_hpvvax == "Not sure" ~ "No",
+        TRUE ~ as.character(knows_where_get_hpvvax)
+      ),
+      child_recommended_vax = case_when(
+        child_recommended_vax == "Not sure" ~ "No",
+        TRUE ~ as.character(child_recommended_vax)
+      ),
+      child_vax_others = case_when(
+        child_vax_others == "Not sure" ~ "No",
+        TRUE ~ as.character(child_vax_others)
+      )
+    )
+}
+
+train_data <- recode_features(train_data)
+test_data  <- recode_features(test_data)
+```
+
+### (Optional but recommended) Re-check VIF after recoding
+```{r}
+vif(glm(hesitancy ~ ., data = train_data, family = binomial))
+```
+
+### Drop near-zero-variance variables (assessed on TRAIN only)
+```{r}
+nzv <- nearZeroVar(train_data, saveMetrics = TRUE)
+print(nzv[nzv$nzv, , drop = FALSE])
+
+nzv_vars <- rownames(nzv)[nzv$nzv]
+if (length(nzv_vars) > 0) {
+  train_data <- train_data %>% dplyr::select(-all_of(nzv_vars))
+  test_data  <- test_data  %>% dplyr::select(-all_of(nzv_vars))
+}
+cat("Dropped for near-zero variance:", paste(nzv_vars, collapse = ", "), "\n")
+```
+
+### Re-factor recoded columns
+```{r}
+factor_cols <- c("marital_status", "education", "religion", "child_vax_others",
+                  "knows_cc_vax_exist", "knows_where_get_hpvvax", "child_recommended_vax")
+factor_cols <- intersect(factor_cols, names(train_data))
+
+train_data <- train_data %>% mutate(across(all_of(factor_cols), as.factor))
+test_data  <- test_data  %>% mutate(across(all_of(factor_cols), as.factor))
+```
+
+### Set reference (baseline) categories
+```{r}
+train_data <- train_data %>%
+  mutate(
+    hesitancy = as.factor(hesitancy),
+
+    # Attitudes & Trust
+    thinks_vax_safe        = fct_relevel(thinks_vax_safe,        "Safe"),
+    concern_adverse_rx     = fct_relevel(concern_adverse_rx,     "No"),
+    trust_moh              = fct_relevel(trust_moh,              "Yes"),
+    trust_vax_comps        = fct_relevel(trust_vax_comps,        "Yes"),
+    insufficient_vacc_info = fct_relevel(insufficient_vacc_info, "No"),
+    leaders_support_vax    = fct_relevel(leaders_support_vax,    "Yes"),
+    other_parents_vax      = fct_relevel(other_parents_vax,      "Yes"),
+
+    # Knowledge & Awareness
+    heard_of_cc             = fct_relevel(heard_of_cc,             "Yes"),
+    heard_of_hpv             = fct_relevel(heard_of_hpv,             "Yes"),
+    knows_where_get_hpvvax   = fct_relevel(knows_where_get_hpvvax,   "Yes"),
+    knows_cc_vax_exist       = fct_relevel(knows_cc_vax_exist,       "Yes"),
+
+    # Experience / History
+    child_vax_others          = fct_relevel(child_vax_others,          "Yes"),
+    child_recommended_vax     = fct_relevel(child_recommended_vax,     "Yes"),
+    parent_vax_any              = fct_relevel(parent_vax_any,              "Yes"),
+    chronic_d                    = fct_relevel(chronic_d,                    "No"),
+    knows_cc_case                 = fct_relevel(knows_cc_case,                 "No"),
+
+    # Socio-demographics
+    gender                          = fct_relevel(gender,                          "Male"),
+    gender_child                     = fct_relevel(gender_child,                     "Male"),
+    marital_status                   = fct_relevel(marital_status,                   "Married/Cohabiting"),
+    health_area                       = fct_relevel(health_area,                       "Molyko"),
+    employment_status                  = fct_relevel(employment_status,                  "Employed (nonmanual)"),
+    education                           = fct_relevel(education,                           "Tertiary"),
+    h_income                             = fct_relevel(h_income,                             "50 - <100"),
+    religion                              = fct_relevel(religion,                              "Pentecostal")
+  )
+
+requested_ref <- c(
+  thinks_vax_safe = "Safe", concern_adverse_rx = "No", trust_moh = "Yes",
+  trust_vax_comps = "Yes", insufficient_vacc_info = "No", leaders_support_vax = "Yes",
+  other_parents_vax = "Yes", heard_of_cc = "Yes", heard_of_hpv = "Yes",
+  knows_where_get_hpvvax = "Yes", knows_cc_vax_exist = "Yes", child_vax_others = "Yes",
+  child_recommended_vax = "Yes", parent_vax_any = "Yes", chronic_d = "No",
+  knows_cc_case = "No", gender = "Male", gender_child = "Male",
+  marital_status = "Married/Cohabiting",
+  health_area = "Molyko", employment_status = "Employed (nonmanual)",
+  education = "Tertiary", h_income = "50 - <100", religion = "Pentecostal"
+)
+
+ref_ok <- vapply(names(requested_ref), function(v) {
+  identical(levels(train_data[[v]])[1], requested_ref[[v]])
+}, logical(1))
+
+if (!all(ref_ok)) {
+  warning("Requested reference level was NOT applied (level not found in the data) for: ",
+          paste(names(ref_ok)[!ref_ok], collapse = ", "))
+}
+```
+
+### Mirror the exact factor-level ordering (including reference levels) into test_data
+```{r}
+factor_cols <- names(train_data)[sapply(train_data, is.factor)]
+
+test_data <- test_data %>%
+  mutate(
+    across(
+      all_of(factor_cols),
+      ~ factor(.x, levels = levels(train_data[[cur_column()]]))
+    )
+  )
+```
+
+### Check for test-set levels absent from TRAIN
+```{r}
+unseen_levels <- sapply(
+  dplyr::select(test_data, where(is.factor)),
+  anyNA
+)
+
+if (any(unseen_levels)) {
+  warning(
+    "Levels present in test but not train for: ",
+    paste(names(unseen_levels)[unseen_levels], collapse = ", ")
+  )
+}
+```
+
+### Confirm outcome balance
+```{r}
+cat("Train prevalence:\n"); print(prop.table(table(train_data$hesitancy)))
+cat("Test  prevalence:\n"); print(prop.table(table(test_data$hesitancy)))
+```
+
+
+## EXPLORATORY ANALYSIS
+
+```{r}
+data_desc <- dplyr::bind_rows(train_data, test_data)
+```
+
+### Descriptive exploration
+```{r}
+tbl_summary(
+  data_desc,
+  by = hesitancy,
+  type = all_dichotomous() ~ "categorical",
+  statistic = list(all_categorical() ~ "{n} ({p}%)")
+)
+```
+
+### Bivariate exploration
+```{r}
+chisq.test(table(data_desc$thinks_vax_safe,        data_desc$hesitancy))
+chisq.test(table(data_desc$trust_moh,              data_desc$hesitancy))
+chisq.test(table(data_desc$insufficient_vacc_info, data_desc$hesitancy))
+```
+
+## GROUPED LASSO — VARIABLE SELECTION
+
+```{r}
+# Build model matrices
+mm_full <- model.matrix(hesitancy ~ ., data = train_data)
+
+X_train <- mm_full[, -1, drop = FALSE]
+X_test  <- model.matrix(hesitancy ~ ., data = test_data)[, -1, drop = FALSE]
+
+stopifnot(nrow(X_train) == nrow(train_data),nrow(X_test) == nrow(test_data))
+
+# Outcome representations
+y_train_fac <- train_data$hesitancy
+y_test_fac  <- test_data$hesitancy
+
+y_train_num <- as.numeric(train_data$hesitancy == "Yes")
+y_test_num  <- as.numeric(test_data$hesitancy == "Yes")
+
+# Group assignment for grouped LASSO
+group <- attr(mm_full, "assign")[-1]
+
+stopifnot(!any(is.na(group)),length(group) == ncol(X_train))
+```
+
+### Fit grouped LASSO with cross-validation
+```{r}
+set.seed(123)
+cv_grp <- cv.grpreg(X_train, y_train_num, group = group, family = "binomial")
+
+selected_coefs_min <- coef(cv_grp, lambda = cv_grp$lambda.min)
+
+cat("\n--- Non-zero coefs at lambda.min ---\n")
+print(selected_coefs_min[selected_coefs_min != 0])
+```
+
+### Programmatically derive the selected variable list
+
+```{r}
+nonzero_names <- names(selected_coefs_min)[selected_coefs_min != 0]
+nonzero_names <- setdiff(nonzero_names, "(Intercept)")
+
+predictor_terms <- attr(terms(hesitancy ~ ., data = train_data),"term.labels")
+group_lookup <- setNames(predictor_terms,seq_along(predictor_terms))
+selected_group_id <- unique(group[match(nonzero_names, colnames(X_train))])
+selected_vars <- unname(group_lookup[as.character(selected_group_id)])
+
+cat("Variables selected by grouped LASSO:\n")
+print(selected_vars)
+
+logit_formula <- reformulate(selected_vars,response = "hesitancy")
+print(logit_formula)
+```
+
+
+## MODEL 1: LOGISTIC REGRESSION
+
+### Fit final logistic regression model
+```{r}
+final_model <- glm(logit_formula, data = train_data, family = binomial)
+summary(final_model)
+```
+
+
+### Check for separation / quasi-complete separation
+```{r}
+# --- 1. Outcome-rate-by-level screen
+
+selected_factor_vars <- selected_vars[sapply(train_data[, selected_vars, drop = FALSE], is.factor)]
+separation_flags <- character(0)
+
+for (v in selected_factor_vars) {
+  tab <- train_data %>%
+    dplyr::count(.data[[v]], hesitancy) %>%
+    tidyr::pivot_wider(names_from = hesitancy, values_from = n, values_fill = 0) %>%
+    dplyr::mutate(rate_hesitant = round(Yes / (Yes + No), 3))
+
+  flagged <- any(tab$rate_hesitant <= 0.05 | tab$rate_hesitant >= 0.95, na.rm = TRUE)
+  if (flagged) separation_flags <- c(separation_flags, v)
+
+  cat("\nVariable:", v, if (flagged) " <-- FLAGGED: extreme prevalence difference" else "", "\n")
+  print(tab)
+}
+
+cat("\nVariables flagged for possible quasi-separation:",
+    if (length(separation_flags) > 0) paste(separation_flags, collapse = ", ") else "none", "\n")
+
+# --- 2. Formal separation diagnostic ---
+cat("\n--- Formal diagnostic: detectseparation::detect_separation() ---\n")
+sep_check <- glm(logit_formula, data = train_data, family = binomial,
+                  method = "detect_separation")
+print(sep_check)
+```
+
+### Tune optimal threshold (via cross-validated out-of-fold probabilities)
+```{r}
+ctrl_glm <- trainControl(
+  method          = "repeatedcv",
+  number          = 10,
+  repeats         = 3,
+  classProbs      = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+
+set.seed(123)
+logit_cv <- train(
+  logit_formula,
+  data      = train_data,
+  method    = "glm",
+  family    = "binomial",
+  trControl = ctrl_glm,
+  metric    = "ROC"
+)
+
+cv_pred_logit   <- logit_cv$pred
+roc_train_logit <- roc(cv_pred_logit$obs, cv_pred_logit$Yes, quiet = TRUE)
+
+thr_logit <- as.numeric(coords(roc_train_logit, "best", best.method = "youden")["threshold"])[1]
+cat("Optimal CV Threshold (Youden's J):", thr_logit, "\n")
+```
+
+### Evaluate model on TEST data
+```{r}
+test_prob <- predict(final_model, newdata = test_data, type = "response")
+
+roc_test <- roc(response = y_test_fac, predictor = test_prob, levels = c("No", "Yes"), direction = "<", quiet = TRUE)
+cat("Logistic Test AUC:", auc(roc_test), "\n")
+
+logit_pred <- factor(ifelse(test_prob >= thr_logit, "Yes", "No"), levels = c("No", "Yes"))
+y_test_r   <- factor(y_test_fac, levels = c("No", "Yes"))
+
+cm_logit <- confusionMatrix(logit_pred, y_test_r, positive = "Yes")
+print(cm_logit)
+```
+
+### Odds Ratios (profile-likelihood CI and profile-likelihood-ratio p-values)
+
+```{r}
+pl_ci <- confint(final_model)
+
+mm_assign    <- attr(model.matrix(final_model), "assign")
+term_labels  <- attr(terms(final_model), "term.labels")
+coef_to_term <- setNames(c("(Intercept)", term_labels)[mm_assign + 1], names(coef(final_model)))
+
+pl_anova   <- car::Anova(final_model, type = "II", test.statistic = "LR")
+term_pvals <- setNames(pl_anova$`Pr(>Chisq)`, rownames(pl_anova))
+
+lr_summary_pl <- data.frame(
+  Variable       = rownames(pl_ci),
+  Estimate       = coef(final_model)[rownames(pl_ci)],
+  Lower_CI_logit = pl_ci[, 1],
+  Upper_CI_logit = pl_ci[, 2],
+  OR             = exp(coef(final_model)[rownames(pl_ci)]),
+  Lower_CI       = exp(pl_ci[, 1]),
+  Upper_CI       = exp(pl_ci[, 2]),
+  Term           = coef_to_term[rownames(pl_ci)]
+) %>%
+  filter(Variable != "(Intercept)") %>%
+  mutate(
+    P_Value   = term_pvals[Term],
+    Predictor = relabel_vars(Variable)
+  )
+
+final_table_pl <- lr_summary_pl %>%
+  mutate(
+    `OR (95% CI, profile likelihood)` = paste0(round(OR, 3), " (", round(Lower_CI, 3), " - ", round(Upper_CI, 3), ")"),
+    `LR-test p-value`                 = ifelse(P_Value < 0.001, "< 0.001", as.character(round(P_Value, 3)))
+  ) %>%
+  arrange(desc(OR)) %>%
+  dplyr::select(Predictor, `OR (95% CI, profile likelihood)`, `LR-test p-value`)
+
+print(final_table_pl, row.names = FALSE)
+# write.csv(final_table_pl, "logistic_regression_odds_ratios_profile_likelihood.csv", row.names = FALSE)
+```
+
+## RANDOM FOREST
+
+### Tune hyperparameters
+```{r}
+train_data$hesitancy <- factor(train_data$hesitancy, levels = c("No", "Yes"))
+test_data$hesitancy  <- factor(test_data$hesitancy,  levels = c("No", "Yes"))
+
+ctrl <- trainControl(
+  method          = "repeatedcv",
+  number          = 10,
+  repeats         = 3,
+  classProbs      = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+
+p_predictors <- ncol(train_data) - 1  # minus the outcome column
+mtry_grid <- expand.grid(mtry = seq(2, p_predictors, by = 1))
+
+set.seed(123)
+rf_grid <- train(
+  hesitancy ~ .,
+  data       = train_data,
+  method     = "rf",
+  trControl  = ctrl,
+  tuneGrid   = mtry_grid,
+  metric     = "ROC",
+  ntree      = 500,
+  importance = TRUE
+)
+
+cat("Best mtry:", rf_grid$bestTune$mtry, "\n")
+plot(rf_grid)
+```
+
+### Find optimal threshold
+```{r}
+cv_predictions <- rf_grid$pred
+roc_train_rf   <- roc(cv_predictions$obs, cv_predictions$Yes, quiet = TRUE)
+
+thr_rf <- as.numeric(coords(roc_train_rf, "best", best.method = "youden")["threshold"])[1]
+cat("Optimal Training RF Threshold (Youden's J):", thr_rf, "\n")
+```
+
+### Evaluate model
+```{r}
+rf_prob <- predict(rf_grid, newdata = test_data, type = "prob")[, "Yes"]
+
+roc_test_rf <- roc(response = test_data$hesitancy, predictor = rf_prob, levels = c("No", "Yes"), direction = "<", quiet = TRUE)
+cat("RF Test AUC:", auc(roc_test_rf), "\n")
+
+rf_pred <- factor(ifelse(rf_prob >= thr_rf, "Yes", "No"), levels = c("No", "Yes"))
+
+cm_rf <- confusionMatrix(rf_pred, test_data$hesitancy, positive = "Yes")
+print(cm_rf)
+```
+
+### Variable importance plot
+```{r}
+imp_raw <- varImp(rf_grid, scale = TRUE)
+
+imp_df <- imp_raw$importance %>%
+  tibble::rownames_to_column("Variable") %>%
+  dplyr::select(Variable, Importance = Yes) %>%
+  dplyr::arrange(dplyr::desc(Importance)) %>%
+  dplyr::slice_head(n = 12) %>%
+  dplyr::mutate(Clean_Variable = relabel_vars(Variable))
+
+ggplot(imp_df, aes(x = reorder(Clean_Variable, Importance), y = Importance, fill = Importance)) +
+  geom_col(width = 0.65, color = "white", lwd = 0.2) +
+  coord_flip() +
+  scale_fill_viridis(option = "D", direction = -1) +
+  labs(
+    title    = "Variable Importance — Random Forest",
+    subtitle = "Top 12 predictors of HPV vaccine hesitancy",
+    x        = NULL,
+    y        = "Relative Importance Score (0 - 100)"
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
+    plot.subtitle      = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
+    legend.position    = "none",
+    panel.grid.major.x = element_line(color = "grey90", linewidth = 0.4),
+    axis.text.y        = element_text(face = "bold", color = "black")
+  )
+```
+
+
+
+## XGBOOST
+
+```{r}
+X_train_xgb <- X_train
+X_test_xgb  <- X_test
+storage.mode(X_train_xgb) <- "numeric"
+storage.mode(X_test_xgb)  <- "numeric"
+
+y_train_xgb <- y_train_num
+y_test_xgb  <- y_test_num
+
+dtrain <- xgb.DMatrix(X_train_xgb, label = y_train_xgb)
+dtest  <- xgb.DMatrix(X_test_xgb,  label = y_test_xgb)
+```
+
+### Tune hyperparameters
+```{r}
+xgb_params <- list(
+  objective        = "binary:logistic",
+  eval_metric      = "auc",
+  eta              = 0.05,
+  max_depth        = 4,
+  min_child_weight = 5,
+  subsample        = 0.8,
+  colsample_bytree = 0.8,
+  gamma            = 0.5
+)
+
+set.seed(123)
+cv_xgb <- xgb.cv(
+  params                = xgb_params,
+  data                  = dtrain,
+  nrounds               = 500,
+  nfold                 = 5,
+  early_stopping_rounds = 30,
+  maximize              = TRUE,
+  prediction            = TRUE,
+  verbose               = 0
+)
+
+eval_log <- cv_xgb$evaluation_log
+best_iter <- if (!is.null(cv_xgb$best_iteration)) {
+  cv_xgb$best_iteration
+} else {
+  eval_log$iter[which.max(eval_log$test_auc_mean)]
+}
+
+set.seed(123)
+final_xgb <- xgb.train(
+  params  = xgb_params,
+  data    = dtrain,
+  nrounds = best_iter,
+  verbose = 0
+)
+```
+
+### Find optimal threshold
+```{r}
+cv_probs <- as.vector(cv_xgb$pred)
+
+if (length(y_train_xgb) != length(cv_probs)) {
+  cv_probs <- predict(final_xgb, dtrain)
+}
+
+roc_train_xgb <- roc(y_train_xgb, cv_probs, quiet = TRUE)
+thr_xgb <- as.numeric(coords(roc_train_xgb, "best", best.method = "youden")["threshold"])[1]
+cat("Optimal Training XGBoost Threshold (Youden's J):", thr_xgb, "\n")
+```
+
+### Evaluate model
+```{r}
+xgb_prob <- predict(final_xgb, dtest)
+
+roc_test_xgb <- roc(response = test_data$hesitancy, predictor = xgb_prob, levels = c("No", "Yes"), direction = "<", quiet = TRUE)
+cat("XGBoost Test AUC:", auc(roc_test_xgb), "\n")
+
+xgb_pred <- factor(ifelse(xgb_prob >= thr_xgb, "Yes", "No"), levels = c("No", "Yes"))
+
+cm_xgb <- confusionMatrix(xgb_pred, test_data$hesitancy, positive = "Yes")
+print(cm_xgb)
+```
+
+### Variable importance plot
+```{r}
+importance_matrix <- xgb.importance(feature_names = colnames(X_train_xgb), model = final_xgb)
+
+xgb_imp_df <- as.data.frame(importance_matrix) %>%
+  rename(Variable = Feature, Importance = Gain) %>%
+  mutate(Importance = Importance * 100) %>%
+  slice_head(n = 12) %>%
+  mutate(Clean_Variable = relabel_vars(Variable))
+
+ggplot(xgb_imp_df, aes(x = reorder(Clean_Variable, Importance), y = Importance, fill = Importance)) +
+  geom_col(width = 0.65, color = "white", lwd = 0.2) +
+  coord_flip() +
+  scale_fill_viridis(option = "E", direction = -1) +
+  labs(
+    title    = "Variable Importance — XGBoost",
+    subtitle = "Top 12 predictors based on Information Gain",
+    x        = NULL,
+    y        = "Information Gain Contribution (%)"
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
+    plot.subtitle      = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
+    legend.position    = "none",
+    panel.grid.major.x = element_line(color = "grey90", linewidth = 0.4),
+    axis.text.y        = element_text(face = "bold", color = "black")
+  )
+```
+
+
+## SHAP EXPLAINABILITY
+```{r}
+shap_contrib <- predict(final_xgb, X_test_xgb, predcontrib = TRUE)
+
+shap_baseline <- mean(shap_contrib[, ncol(shap_contrib)])
+sv <- shapviz(shap_contrib[, -ncol(shap_contrib), drop = FALSE], X = X_test_xgb, baseline = shap_baseline)
+
+colnames(sv$S) <- relabel_vars(colnames(sv$S))
+colnames(sv$X) <- colnames(sv$S)
+```
+
+### SHAP global importance (bar)
+```{r}
+sv_importance(sv, kind = "bar", max_display = 15) +
+  labs(title = "SHAP Feature Importance (Top 15)",
+       x = "Mean |SHAP value|", y = "Predictor") +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.text  = element_text(color = "black"))
+```
+
+### SHAP beeswarm summary
+```{r}
+sv_importance(sv, kind = "beeswarm", max_display = 12) +
+  labs(
+    title    = "SHAP Beeswarm Impact Distribution",
+    subtitle = "Directional effects of top 12 features on vaccine hesitancy predictions",
+    x        = "SHAP Value (Impact on Model output log-odds)"
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    plot.title    = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
+    plot.subtitle = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
+    axis.text.y   = element_text(face = "bold", color = "black"),
+    legend.text   = element_text(size = 9)
+  )
+```
+
+### SHAP dependence plots
+```{r}
+all_names <- colnames(sv$X)
+
+v_info <- all_names[grep("insufficient",        all_names, ignore.case = TRUE)[1]]
+v_safe <- all_names[grep("safety",               all_names, ignore.case = TRUE)[1]]
+v_moh  <- all_names[grep("ministry of health",   all_names, ignore.case = TRUE)[1]]
+v_age  <- all_names[grep("^age",                 all_names, ignore.case = TRUE)[1]]
+
+stopifnot(!anyNA(c(v_info, v_safe, v_moh, v_age)))
+
+p1 <- sv_dependence(sv, v = v_info, color_var = v_moh) +
+  labs(y = "SHAP Value", x = "Insufficient Information Status") +
+  theme_classic(base_size = 11) +
+  theme(axis.text.x = element_text(face = "bold"))
+
+p2 <- sv_dependence(sv, v = v_safe, color_var = v_info) +
+  labs(y = "SHAP Value", x = "Perceived Safety Status") +
+  theme_classic(base_size = 11) +
+  theme(axis.text.x = element_text(face = "bold"))
+
+p3 <- sv_dependence(sv, v = v_moh, color_var = v_info) +
+  labs(y = "SHAP Value", x = "Trust in MoH Status") +
+  theme_classic(base_size = 11) +
+  theme(axis.text.x = element_text(face = "bold"))
+
+p4 <- sv_dependence(sv, v = v_age, color_var = v_moh) +
+  labs(y = "SHAP Value", x = "Age (Years)") +
+  theme_classic(base_size = 11)
+
+final_grid <- (p1 | p2) / (p3 | p4)
+
+final_grid + plot_annotation(
+  title    = "SHAP Partial Dependence Profiling",
+  subtitle = "Granular tracking of specific public health attributes against vaccine hesitancy risk",
+  theme    = theme(
+    plot.title    = element_text(face = "bold", size = 16, margin = ggplot2::margin(b = 4)),
+    plot.subtitle = element_text(size = 11, color = "grey30")
+  )
+)
+```
+
+### Waterfall plots
+```{r}
+i_high <- which.max(xgb_prob)   # highest predicted probability of hesitancy
+i_low  <- which.min(xgb_prob)   # lowest predicted probability of hesitancy
+
+sv_waterfall(sv, row_id = i_high) + labs(title = paste("Most Hesitant (Row:", i_high, ")"))
+sv_waterfall(sv, row_id = i_low)  + labs(title = paste("Least Hesitant (Row:", i_low, ")"))
+```
+
+## MODEL COMPARISON
+
+```{r}
+compute_metrics_with_ci <- function(test_probs, test_preds, true_labels, positive_class = "Yes") {
+
+  true_labels <- factor(true_labels, levels = c("No", "Yes"))
+  test_preds  <- factor(test_preds,  levels = c("No", "Yes"))
+
+  cm <- confusionMatrix(test_preds, true_labels, positive = positive_class)
+
+  counts <- cm$table
+  negative_class <- setdiff(levels(true_labels),positive_class)
+
+  TP <- counts[positive_class, positive_class]
+  FP <- counts[positive_class, negative_class]
+  FN <- counts[negative_class, positive_class]
+  TN <- counts[negative_class, negative_class]
+
+  total_cases <- TP + FP + FN + TN
+  actual_pos  <- TP + FN
+  actual_neg  <- TN + FP
+
+  # 1. AUC-ROC CI (DeLong)
+  roc_obj <- roc(true_labels, test_probs, quiet = TRUE)
+  auc_val <- as.numeric(auc(roc_obj))
+  auc_ci  <- as.numeric(ci.auc(roc_obj, method = "delong"))
+
+  # 2. Accuracy CI (Clopper-Pearson)
+  acc_val <- cm$overall["Accuracy"]
+  acc_ci  <- binom::binom.confint(TP + TN, total_cases, conf.level = 0.95, method = "exact")
+
+  # 3. Sensitivity CI (Clopper-Pearson)
+  sens_val <- cm$byClass["Sensitivity"]
+  sens_ci  <- binom::binom.confint(TP, actual_pos, conf.level = 0.95, method = "exact")
+
+  # 4. Specificity CI (Clopper-Pearson)
+  spec_val <- cm$byClass["Specificity"]
+  spec_ci  <- binom::binom.confint(TN, actual_neg, conf.level = 0.95, method = "exact")
+
+  # 5. F1-Score CI (bootstrap, 2000 resamples)
+  f1_val <- cm$byClass["F1"]
+
+  set.seed(42)
+  B <- 2000
+  boot_f1s <- numeric(B)
+
+  for (i in 1:B) {
+    boot_idx <- sample(seq_along(true_labels), replace = TRUE)
+    b_true   <- true_labels[boot_idx]
+    b_pred   <- test_preds[boot_idx]
+    b_cm     <- table(Predicted = b_pred, Actual = b_true)
+
+    b_TP <- tryCatch(b_cm["Yes", "Yes"], error = function(e) 0)
+    b_FP <- tryCatch(b_cm["Yes", "No"],  error = function(e) 0)
+    b_FN <- tryCatch(b_cm["No", "Yes"],  error = function(e) 0)
+
+    precision <- if ((b_TP + b_FP) == 0) 0 else b_TP / (b_TP + b_FP)
+    recall    <- if ((b_TP + b_FN) == 0) 0 else b_TP / (b_TP + b_FN)
+
+    boot_f1s[i] <- if ((precision + recall) == 0) 0 else 2 * (precision * recall) / (precision + recall)
+  }
+  f1_ci <- quantile(boot_f1s, probs = c(0.025, 0.975), na.rm = TRUE)
+
+  fmt <- function(val, lower, upper) {
+    paste0(round(val, 3), " (", round(lower, 3), " - ", round(upper, 3), ")")
+  }
+
+  data.frame(
+    Metric = c("AUC-ROC", "Accuracy", "Sensitivity", "Specificity", "F1-Score"),
+    Estimate_and_95_CI = c(
+      fmt(auc_val,  auc_ci[1],     auc_ci[3]),
+      fmt(acc_val,  acc_ci$lower,  acc_ci$upper),
+      fmt(sens_val, sens_ci$lower, sens_ci$upper),
+      fmt(spec_val, spec_ci$lower, spec_ci$upper),
+      fmt(f1_val,   f1_ci[1],      f1_ci[2])
+    )
+  )
+}
+
+metrics_lr <- compute_metrics_with_ci(test_prob, logit_pred, test_data$hesitancy)
+metrics_rf <- compute_metrics_with_ci(rf_prob, rf_pred, test_data$hesitancy)
+metrics_xgb <- compute_metrics_with_ci(xgb_prob, xgb_pred, test_data$hesitancy)
+
+unified_table <- data.frame(
+  Metric              = metrics_lr$Metric,
+  Logistic_Regression = metrics_lr$Estimate_and_95_CI,
+  Random_Forest       = metrics_rf$Estimate_and_95_CI,
+  XGBoost             = metrics_xgb$Estimate_and_95_CI
+)
+
+print(unified_table)
+```
+
+
+```{r}
+library(pROC)
+
+# ---------------------------------------------------------
+# 1. Create ROC objects for the three models
+# ---------------------------------------------------------
+
+roc_lr <- roc_test
+roc_rf <- roc_test_rf
+roc_xgb <- roc_test_xgb
+
+# ---------------------------------------------------------
+# 2. Pairwise DeLong tests
+# ---------------------------------------------------------
+
+# Logistic Regression vs Random Forest
+delong_lr_rf <- roc.test(
+  roc_lr,
+  roc_rf,
+  method = "delong",
+  paired = TRUE
+)
+
+# Logistic Regression vs XGBoost
+delong_lr_xgb <- roc.test(
+  roc_lr,
+  roc_xgb,
+  method = "delong",
+  paired = TRUE
+)
+
+# Random Forest vs XGBoost
+delong_rf_xgb <- roc.test(
+  roc_rf,
+  roc_xgb,
+  method = "delong",
+  paired = TRUE
+)
+
+
+# ---------------------------------------------------------
+# 3. Extract test statistic and p-value
+# ---------------------------------------------------------
+auc_lr  <- as.numeric(auc(roc_lr))
+auc_rf  <- as.numeric(auc(roc_rf))
+auc_xgb <- as.numeric(auc(roc_xgb))
+
+auc_comparison <- data.frame(
+  Comparison = c("Logistic Regression vs Random Forest", "Logistic Regression vs XGBoost", "Random Forest vs XGBoost"),
+  AUC_1 = c(auc_lr, auc_lr, auc_rf),
+  AUC_2 = c(auc_rf,auc_xgb,auc_xgb),
+  DeLong_Z = c(as.numeric(delong_lr_rf$statistic), as.numeric(delong_lr_xgb$statistic), as.numeric(delong_rf_xgb$statistic)),
+  P_value = c(delong_lr_rf$p.value, delong_lr_xgb$p.value, delong_rf_xgb$p.value))
+
+# Round for reporting
+auc_comparison$AUC_1 <- round(auc_comparison$AUC_1, 3)
+auc_comparison$AUC_2 <- round(auc_comparison$AUC_2, 3)
+auc_comparison$DeLong_Z <- round(auc_comparison$DeLong_Z, 3)
+auc_comparison$P_value <- signif(auc_comparison$P_value, 3)
+
+print(auc_comparison)
+```
+
+
+
+
+### ROC curve comparison plot
+```{r}
+df_lr <- data.frame(
+  Specificity = roc_lr$specificities,
+  Sensitivity = roc_lr$sensitivities,
+  Model       = "Logistic Regression"
+)
+df_rf <- data.frame(
+  Specificity = roc_rf$specificities,
+  Sensitivity = roc_rf$sensitivities,
+  Model       = "Random Forest"
+)
+df_xgb <- data.frame(
+  Specificity = roc_xgb$specificities,
+  Sensitivity = roc_xgb$sensitivities,
+  Model       = "XGBoost"
+)
+
+plot_data <- dplyr::bind_rows(df_lr, df_rf, df_xgb)
+
+ggplot(plot_data, aes(x = Specificity, y = Sensitivity, color = Model)) +
+  geom_path(linewidth = 1.1) +
+  geom_abline(intercept = 1, slope = -1, linetype = "dashed", color = "grey50") +
+  scale_x_reverse(limits = c(1, 0), breaks = seq(0, 1, by = 0.2)) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.2)) +
+  scale_color_manual(values = c("#E69F00", "#56B4E9", "#009E73")) +
+  labs(
+    title    = "ROC Curves for Vaccine Hesitancy Classification Models",
+    x        = "Specificity (True Negative Rate)",
+    y        = "Sensitivity (True Positive Rate)",
+    color    = "Model Selection"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
+    plot.subtitle      = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
+    legend.position         = "inside",
+    legend.position.inside  = c(0.70, 0.20),
+    legend.background  = element_rect(fill = "white", color = "grey80", linewidth = 0.5),
+    legend.text        = element_text(size = 10),
+    panel.grid.major   = element_line(color = "grey92"),
+    panel.grid.minor   = element_blank(),
+    axis.line          = element_line(color = "black")
+  )
+```
+
+
+## CALIBRATION ASSESSMENT
+
+### Helper functions
+```{r}
+brier_score <- function(probs, actual_binary) {
+  mean((probs - actual_binary)^2)
+}
+calibration_data <- function(probs, actual_binary, bins = 10) {
+  df <- data.frame(prob = probs, actual = actual_binary)
+  df$bin <- dplyr::ntile(df$prob, bins)
+
+  agg <- df %>%
+    dplyr::group_by(bin) %>%
+    dplyr::summarise(
+      mean_predicted = mean(prob),
+      n_events       = sum(actual),
+      n              = dplyr::n(),
+      .groups = "drop"
+    )
+
+  ci <- binom::binom.confint(agg$n_events, agg$n, method = "wilson")
+  agg$observed_prop <- ci$mean
+  agg$lower <- ci$lower
+  agg$upper <- ci$upper
+  agg
+}
+```
+
+### Brier scores (test set)
+```{r}
+brier_table <- data.frame(
+  Model       = c("Logistic Regression", "Random Forest", "XGBoost"),
+  Brier_Score = c(
+    brier_score(test_prob, y_test_num),
+    brier_score(rf_prob,   y_test_num),
+    brier_score(xgb_prob,  y_test_num)
+  )
+)
+brier_table$Brier_Score <- round(brier_table$Brier_Score, 4)
+
+naive_brier <- round(mean(y_test_num) * (1 - mean(y_test_num)), 4)
+cat("Naive (base-rate-only) Brier score reference:", naive_brier, "\n\n")
+
+print(brier_table)
+```
+
+### Calibration slope and intercept (95% CI)
+
+```{r}
+calibration_slope_intercept <- function(probs, actual_binary, model_name) {
+  eps     <- 1e-6
+  p       <- pmin(pmax(probs, eps), 1 - eps)   # guard against logit(0) / logit(1)
+  logit_p <- log(p / (1 - p))
+
+  slope_fit <- glm(actual_binary ~ logit_p, family = binomial)
+  slope_est <- coef(slope_fit)["logit_p"]
+  slope_ci  <- confint.default(slope_fit)["logit_p", ]
+
+  intercept_fit <- glm(actual_binary ~ offset(logit_p), family = binomial)
+  intercept_est <- coef(intercept_fit)["(Intercept)"]
+  intercept_ci  <- confint.default(intercept_fit)["(Intercept)", ]
+
+  data.frame(
+    Model                  = model_name,
+    Calibration_Intercept  = sprintf("%.3f (%.3f - %.3f)", intercept_est, intercept_ci[1], intercept_ci[2]),
+    Calibration_Slope      = sprintf("%.3f (%.3f - %.3f)", slope_est, slope_ci[1], slope_ci[2])
+  )
+}
+
+cal_stats_lr  <- calibration_slope_intercept(test_prob, y_test_num, "Logistic Regression")
+cal_stats_rf  <- calibration_slope_intercept(rf_prob,   y_test_num, "Random Forest")
+cal_stats_xgb <- calibration_slope_intercept(xgb_prob,  y_test_num, "XGBoost")
+
+calibration_summary <- dplyr::bind_rows(cal_stats_lr, cal_stats_rf, cal_stats_xgb)
+print(calibration_summary, row.names = FALSE)
+# write.csv(calibration_summary, "calibration_slope_intercept.csv", row.names = FALSE)
+```
+
+### Reliability diagram (all three models)
+```{r}
+cal_lr  <- calibration_data(test_prob, y_test_num) %>% dplyr::mutate(Model = "Logistic Regression")
+cal_rf  <- calibration_data(rf_prob,   y_test_num) %>% dplyr::mutate(Model = "Random Forest")
+cal_xgb <- calibration_data(xgb_prob,  y_test_num) %>% dplyr::mutate(Model = "XGBoost")
+
+cal_all <- dplyr::bind_rows(cal_lr, cal_rf, cal_xgb)
+
+ggplot(cal_all, aes(x = mean_predicted, y = observed_prop, color = Model)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey50") +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2.2) +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.015, alpha = 0.5) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.2)) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.2)) +
+  scale_color_manual(values = c("#E69F00", "#56B4E9", "#009E73")) +
+  labs(
+    title    = "Calibration (Reliability) Plot",
+    x        = "Mean Predicted Probability",
+    y        = "Observed Proportion (Hesitant)",
+    color    = "Model"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
+    plot.subtitle      = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
+    legend.position    = "inside",
+    legend.position.inside = c(0.15, 0.85),
+    legend.background  = element_rect(fill = "white", color = "grey80", linewidth = 0.5),
+    panel.grid.minor   = element_blank(),
+    axis.line          = element_line(color = "black")
+  )
+```
+
+### Per-model calibration facets (with bin sample sizes)
+```{r}
+ggplot(cal_all, aes(x = mean_predicted, y = observed_prop)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey50") +
+  geom_line(color = "#2c3e50", linewidth = 0.7) +
+  geom_point(aes(size = n), color = "#2c3e50", alpha = 0.8) +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.015, color = "#2c3e50", alpha = 0.4) +
+  facet_wrap(~ Model) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.25)) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.25)) +
+  labs(
+    title = "Calibration by Model (bubble size = observations per bin)",
+    x     = "Mean Predicted Probability",
+    y     = "Observed Proportion (Hesitant)",
+    size  = "n per bin"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 14),
+    strip.text       = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## SUBGROUP FAIRNESS / PERFORMANCE — LOGISTIC REGRESSION
+
+```{r}
+subgroup_performance <- function(probs, actual_binary, group,
+                                  model_name = "Logistic Regression",
+                                  min_n = 20) {
+
+  eps <- 1e-6
+  group <- droplevels(factor(group))
+
+  out <- lapply(levels(group), function(g) {
+
+    idx      <- which(group == g)
+    n_g      <- length(idx)
+    p_g      <- probs[idx]
+    y_g      <- actual_binary[idx]
+    n_events <- sum(y_g)
+
+    row <- data.frame(
+      Model         = model_name,
+      Subgroup      = g,
+      N             = n_g,
+      N_events      = n_events,
+      Event_rate    = round(n_events / n_g, 3),
+      AUC           = NA_character_,
+      Cal_Intercept = NA_character_,
+      Cal_Slope     = NA_character_,
+      Brier         = NA_real_,
+      Flag          = "",
+      stringsAsFactors = FALSE
+    )
+
+    if (n_g < min_n) {
+      row$Flag <- paste0("n < ", min_n, " -- AUC/calibration unstable, omitted")
+      return(row)
+    }
+    if (n_events == 0 || n_events == n_g) {
+      row$Flag  <- "single outcome class in subgroup -- AUC/calibration undefined"
+      row$Brier <- round(brier_score(p_g, y_g), 4)
+      return(row)
+    }
+
+    # --- Discrimination: AUC with DeLong CI ---
+    roc_g  <- roc(y_g, p_g, quiet = TRUE)
+    auc_g  <- as.numeric(auc(roc_g))
+    auc_ci <- as.numeric(ci.auc(roc_g, method = "delong"))
+    row$AUC <- sprintf("%.3f (%.3f - %.3f)", auc_g, auc_ci[1], auc_ci[3])
+
+    # --- Calibration: intercept & slope
+    p_clip  <- pmin(pmax(p_g, eps), 1 - eps)
+    logit_p <- log(p_clip / (1 - p_clip))
+
+    slope_fit <- tryCatch(glm(y_g ~ logit_p, family = binomial), error = function(e) NULL)
+    if (!is.null(slope_fit)) {
+      slope_est <- coef(slope_fit)["logit_p"]
+      slope_ci  <- tryCatch(confint.default(slope_fit)["logit_p", ],
+                             error = function(e) c(NA, NA))
+      row$Cal_Slope <- sprintf("%.3f (%.3f - %.3f)", slope_est, slope_ci[1], slope_ci[2])
+    }
+
+    intercept_fit <- tryCatch(glm(y_g ~ offset(logit_p), family = binomial), error = function(e) NULL)
+    if (!is.null(intercept_fit)) {
+      intercept_est <- coef(intercept_fit)["(Intercept)"]
+      intercept_ci  <- tryCatch(confint.default(intercept_fit)["(Intercept)", ],
+                                 error = function(e) c(NA, NA))
+      row$Cal_Intercept <- sprintf("%.3f (%.3f - %.3f)", intercept_est, intercept_ci[1], intercept_ci[2])
+    }
+
+    row$Brier <- round(brier_score(p_g, y_g), 4)
+    row
+  })
+
+  dplyr::bind_rows(out)
+}
+```
+
+### Stratify by sex (`gender`)
+```{r}
+subgroup_sex <- subgroup_performance(
+  probs         = test_prob,
+  actual_binary = y_test_num,
+  group         = test_data$gender,
+  model_name    = "Logistic Regression",
+  min_n         = 20
+)
+
+cat("\n--- Logistic Regression: performance by sex (gender) ---\n")
+print(subgroup_sex, row.names = FALSE)
+```
+
+### Stratify by education
+```{r}
+subgroup_education <- subgroup_performance(
+  probs         = test_prob,
+  actual_binary = y_test_num,
+  group         = test_data$education,
+  model_name    = "Logistic Regression",
+  min_n         = 20
+)
+
+cat("\n--- Logistic Regression: performance by education ---\n")
+print(subgroup_education, row.names = FALSE)
+```
+
+### Stratify by health area (additional demographic variable)
+```{r}
+subgroup_health_area <- subgroup_performance(
+  probs         = test_prob,
+  actual_binary = y_test_num,
+  group         = test_data$health_area,
+  model_name    = "Logistic Regression",
+  min_n         = 20
+)
+
+cat("\n--- Logistic Regression: performance by health area ---\n")
+print(subgroup_health_area, row.names = FALSE)
+```
+
+### Combined subgroup fairness table
+```{r}
+fairness_table <- dplyr::bind_rows(
+  subgroup_sex         %>% dplyr::mutate(Stratifier = "Sex"),
+  subgroup_education   %>% dplyr::mutate(Stratifier = "Education"),
+  subgroup_health_area %>% dplyr::mutate(Stratifier = "Health area")
+) %>%
+  dplyr::select(Stratifier, Subgroup, N, N_events, Event_rate,
+                AUC, Cal_Intercept, Cal_Slope, Brier, Flag)
+
+print(fairness_table, row.names = FALSE)
+# write.csv(fairness_table, "logistic_regression_subgroup_fairness.csv", row.names = FALSE)
+```
+
+### Reliability diagrams by subgroup (sex and education)
+```{r}
+cal_by_group <- function(probs, actual_binary, group, bins = 5, min_n = 20) {
+  df <- data.frame(prob = probs, actual = actual_binary, group = group)
+  df <- df[!is.na(df$group), ]
+  groups <- unique(as.character(df$group))
+
+  out <- lapply(groups, function(g) {
+    sub <- df[df$group == g, ]
+    if (nrow(sub) < min_n) return(NULL)  # too few observations to bin meaningfully
+    calibration_data(sub$prob, sub$actual, bins = bins) %>%
+      dplyr::mutate(Subgroup = g)
+  })
+  dplyr::bind_rows(out)
+}
+
+cal_sex <- cal_by_group(test_prob, y_test_num, test_data$gender) %>%
+  dplyr::mutate(Stratifier = "Sex")
+cal_edu <- cal_by_group(test_prob, y_test_num, test_data$education) %>%
+  dplyr::mutate(Stratifier = "Education")
+
+cal_subgroups <- dplyr::bind_rows(cal_sex, cal_edu)
+
+ggplot(cal_subgroups, aes(x = mean_predicted, y = observed_prop, color = Subgroup)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey50") +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 2) +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.02, alpha = 0.5) +
+  facet_wrap(~ Stratifier) +
+  scale_x_continuous(limits = c(0, 1)) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    title    = "Logistic Regression: Calibration by Subgroup",
+    subtitle = "Mean predicted probability vs. observed proportion, by demographic subgroup (test set)",
+    x        = "Mean Predicted Probability",
+    y        = "Observed Proportion (Hesitant)",
+    color    = "Subgroup"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 14),
+    plot.subtitle    = element_text(size = 10, color = "grey30"),
+    strip.text       = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+
+## COMPUTATIONAL ENVIRONMENT
+
+```{r session-info}
+sessionInfo()
+```

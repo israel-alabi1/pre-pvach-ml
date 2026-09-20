@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+title: "PrePVacH-ML: Reproducible code for predicting parental Human papillomavirus vaccine hesitancy"
+message: "If you use this code, please cite the associated manuscript and this repository."
+type: software
+authors:
+  - family-names: Alabi
+    given-names: Israel Oluwamayomikun
+  - family-names: Bekalo
+    given-names: D. B.
+  - family-names: Kartsonaki
+    given-names: Christiana
+  - family-names: Agbor
+    given-names: Valerie N.
+repository-code: "https://github.com/israel-alabi1/pre-pvach-ml"
+license: MIT
+year: 2026
+keywords:
+  - HPV
+  - human papillomavirus
+  - vaccine hesitancy
+  - machine learning
+  - predictive modelling
+  - logistic regression
+  - random forest
+  - XGBoost
+  - SHAP
+  - Cameroon
+  - Buea

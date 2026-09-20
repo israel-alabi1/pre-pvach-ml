@@ -10,5 +10,3 @@ calibration_summary.csv
 auc_pairwise_delong.csv
 subgroup_performance.csv
 ```
-
-Do not place participant-level records or restricted intermediate data here.

@@ -12,6 +12,3 @@
 #   "data.table", "magrittr", "forcats", "detectseparation",
 #   "logistf", "binom", "MASS"
 # ))
-#
-# The final validated environment should be captured with renv before
-# the repository is formally archived.

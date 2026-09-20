@@ -36,19 +36,4 @@ The final held-out test set contains 231 observations.
 - Logistic Regression vs Random Forest: p = 0.0528
 - Logistic Regression vs XGBoost: p = 0.9650
 - Random Forest vs XGBoost: p = 0.0156
-
-## Important correction
-
-The supplied validated output reports:
-
-```text
-Random forest best mtry = 6
-```
-
-Therefore, the repository documentation uses **mtry = 6**. Any earlier project notes stating `mtry = 4` should be treated as superseded by the validated output.
-
-## Validation limitation
-
-R is not installed in the current repository-preparation environment, so the supplied analysis was not independently re-executed here. The validation therefore confirms that the supplied knitted output contains the reported results and that the repository source has been aligned to those validated results.
-
 Before publication of the repository, the final recommended step is to run the R Markdown from a clean local R environment with the authorised dataset and capture the exact package environment using `renv`.

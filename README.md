@@ -182,10 +182,10 @@ See [`CITATION.cff`](CITATION.cff) for machine-readable citation metadata.
 
 ## Authors
 
-Israel Oluwamayomikun Alabi
-D. B. Bekalo
-Christiana Kartsonaki
-Valerie N. Agbor
+Israel Oluwamayomikun Alabi,
+Daniel Biftu Bekalo,
+Christiana Kartsonaki,
+Valerie Ndip Agbor
 
 ## Licence
 

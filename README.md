@@ -1,190 +1,248 @@
 # PrePVacH-ML
 
-**Reproducible code for the manuscript:**
+### Predicting parental Human papillomavirus vaccine hesitancy: development and internal validation of machine learning models
 
-> **Predicting parental Human papillomavirus vaccine hesitancy: development and internal validation of machine learning models**
+**PrePVacH-ML** (**Predicting Parental Vaccine Hesitancy**) contains the reproducible analysis code, validation documentation, and computational environment for a study developing and internally validating machine learning models for parental human papillomavirus (HPV) vaccine hesitancy in Buea, Cameroon.
 
-**PrePVacH** stands for **Predicting Parental Vaccine Hesitancy**. The repository name `pre-pvach-ml` is a concise identifier for the machine-learning analysis underlying the manuscript.
+The study compares **logistic regression, random forest, and XGBoost** using community-based survey data and incorporates grouped feature selection, model calibration, and SHAP-based interpretation.
 
-This repository is intentionally distinct from the MSc thesis project. The **manuscript title above is the canonical publication reference** for this repository.
+> **Manuscript:** *Predicting parental Human papillomavirus vaccine hesitancy: development and internal validation of machine learning models*
 
-## What this repository contains
+---
 
-The repository contains the R code used for the manuscript's predictive-modelling analysis, including:
+## Overview
 
-- data preparation and cleaning;
-- complete-case analysis;
-- stratified training/test splitting;
-- training-set variable screening;
-- grouped LASSO feature selection;
-- logistic regression;
-- random forest;
-- XGBoost;
-- cross-validation and threshold selection;
-- held-out test-set evaluation;
-- discrimination and classification metrics;
-- logistic-regression odds ratios;
-- SHAP-based model interpretation;
-- ROC comparison using pairwise DeLong tests;
-- Brier scores;
-- calibration intercepts and slopes;
-- reliability diagrams; and
-- selected subgroup performance analyses.
+Human papillomavirus vaccination is an important component of cervical cancer prevention. However, parental vaccine hesitancy can limit uptake, particularly where access to reliable vaccine information and trust in health authorities may influence vaccination decisions.
 
-## Validated analysis
+This study investigates whether routinely collected demographic, behavioural, informational, and attitudinal survey variables can be used to predict parental HPV vaccine hesitancy.
 
+The analysis uses data from parents of children aged **9–18 years** in the **Buea Health District (BHD), Cameroon**.
 
+### Study design
 
-### Held-out test-set performance
+- **Setting:** Buea Health District, Cameroon
+- **Study population:** Parents of children aged 9–18 years
+- **Data collection:** August 2023 – March 2024
+- **Original sample:** 1,187 participants
+- **Final complete-case sample:** 1,156 participants
+- **Outcome:** Parental HPV vaccine hesitancy
+- **Model development/evaluation:** Stratified 80/20 train-test split
+- **Held-out test set:** 231 participants
+
+The final analysis included **615 non-hesitant** and **541 hesitant** participants.
+
+---
+
+## Modelling framework
+
+The analysis follows a reproducible modelling workflow comprising data preprocessing, grouped feature selection, model development, internal validation, calibration assessment, and model interpretation.
+
+### Models
+
+1. **Logistic regression**
+   - Group LASSO feature selection was applied before model fitting.
+   - Categorical predictors were treated as grouped variables during feature selection.
+
+2. **Random forest**
+   - Ensemble tree-based model.
+   - Final validated configuration used `ntree = 500` and **`mtry = 6`**.
+
+3. **XGBoost**
+   - Gradient-boosted tree model.
+   - Key model parameters included:
+     - `eta = 0.05`
+     - `max_depth = 4`
+     - `min_child_weight = 5`
+
+### Model evaluation
+
+Models were evaluated on the held-out test set using:
+
+- Area under the receiver operating characteristic curve (AUC-ROC)
+- Accuracy
+- Sensitivity
+- Specificity
+- F1-score
+- Brier score
+- Calibration intercept
+- Calibration slope
+
+Pairwise AUC comparisons were performed using the **DeLong test**.
+
+### Model interpretation
+
+Model interpretation included **SHAP (SHapley Additive exPlanations)** analyses to examine the contribution of predictors to individual and overall model predictions.
+
+---
+
+## Model performance
+
+Performance estimates below are based on the held-out test set.
 
 | Model | AUC (95% CI) | Accuracy | Sensitivity | Specificity | F1-score | Brier score |
 |---|---:|---:|---:|---:|---:|---:|
-| Logistic Regression | 0.869 (0.824–0.914) | 0.771 | 0.731 | 0.805 | 0.749 | 0.1435 |
-| Random Forest | 0.841 (0.789–0.893) | 0.775 | 0.713 | 0.829 | 0.748 | 0.1627 |
+| Logistic regression | 0.869 (0.824–0.914) | 0.771 | 0.732 | 0.805 | 0.749 | 0.1435 |
+| Random forest | 0.841 (0.789–0.893) | 0.775 | 0.713 | 0.829 | 0.748 | 0.1627 |
 | XGBoost | 0.870 (0.825–0.915) | 0.766 | 0.722 | 0.805 | 0.743 | 0.1482 |
-
-The held-out test set contains 231 observations, with 46.8% classified as hesitant.
 
 ### Calibration
 
 | Model | Calibration intercept | Calibration slope |
 |---|---:|---:|
-| Logistic Regression | −0.124 (−0.458 to 0.211) | 1.124 (0.820 to 1.427) |
-| Random Forest | −0.062 (−0.356 to 0.232) | 1.460 (1.084 to 1.837) |
-| XGBoost | −0.089 (−0.397 to 0.218) | 1.438 (1.071 to 1.805) |
+| Logistic regression | -0.124 | 1.124 |
+| Random forest | -0.062 | 1.460 |
+| XGBoost | -0.089 | 1.438 |
 
-### Pairwise DeLong comparisons
+### Pairwise AUC comparisons
 
-| Comparison | P value |
+| Comparison | DeLong p-value |
 |---|---:|
-| Logistic Regression vs Random Forest | 0.0528 |
-| Logistic Regression vs XGBoost | 0.9650 |
-| Random Forest vs XGBoost | 0.0156 |
+| Logistic regression vs random forest | 0.0528 |
+| Logistic regression vs XGBoost | 0.9650 |
+| Random forest vs XGBoost | 0.0156 |
 
+These estimates describe **internal validation performance** on the held-out test set and should not be interpreted as evidence of external validity in other populations or settings.
 
-
-## Data
-
-The participant-level dataset is **not included in this public repository**.
-
-The analysis expects an authorised local copy at:
-
-```text
-data/HPV_vaccine_hesitancy.csv
-```
-
-The dataset would not be uploaded to GitHub unless the relevant ethical, institutional, consent, and data-governance arrangements explicitly permit public release.
-
-
-See [`data/README.md`](data/README.md).
+---
 
 ## Repository structure
 
 ```text
 pre-pvach-ml/
-├── README.md
-├── LICENSE
-├── CITATION.cff
-├── .gitignore
-│
 ├── R/
 │   ├── 00_required_packages.R
 │   └── 01_replication_analysis.Rmd
-│
 ├── data/
 │   └── README.md
-│
 ├── figures/
 │   └── README.md
-│
 ├── results/
 │   └── README.md
-│
 ├── supplementary/
 │   └── README.md
-│
-└── docs/
-    ├── final_validation.md
-    ├── reproducibility.md
-    └── environment.md
-
+├── docs/
+│   ├── environment.md
+│   ├── final_validation.md
+│   └── reproducibility.md
+├── CITATION.cff
+├── LICENSE
+├── README.md
+└── renv.lock
 ```
 
-## Reproducing the analysis
+### Key files
 
-### 1. Clone the repository
+| File | Description |
+|---|---|
+| `R/01_replication_analysis.Rmd` | Main reproducible analysis workflow |
+| `R/00_required_packages.R` | Required R packages |
+| `renv.lock` | Locked computational environment |
+| `docs/environment.md` | Computational environment and package information |
+| `docs/final_validation.md` | Final validation record and reported model results |
+| `docs/reproducibility.md` | Reproducibility guidance |
+| `CITATION.cff` | Citation metadata |
+| `data/README.md` | Data availability and access information |
 
-```bash
-git clone https://github.com/israel-alabi1/pre-pvach-ml.git
-cd pre-pvach-ml
+---
+
+## Reproducibility
+
+The analysis was developed in **R** and the computational environment is recorded using [`renv`](https://rstudio.github.io/renv/).
+
+The repository includes:
+
+- R version information
+- Exact package versions
+- `renv.lock`
+- Reproducibility documentation
+- The complete analysis workflow
+
+The analysis was successfully rerun after generation of the lockfile to verify the reproducibility setup.
+
+To recreate the package environment, use:
+
+```r
+renv::restore()
 ```
 
-### 2. Obtain authorised data
-
-Place:
-
-```text
-HPV_vaccine_hesitancy.csv
-```
-
-in:
-
-```text
-data/
-```
-
-Do not commit the file.
-
-### 3. Install the R dependencies
-
-See [`R/00_required_packages.R`](R/00_required_packages.R).
-
-The final repository includes [`renv.lock`](renv.lock), generated from the validated analysis environment. The complete analysis was successfully rerun after the lockfile was generated, providing the final reproducibility check.
-
-### 4. Run the analysis
-
-Open:
+The analysis workflow is provided in:
 
 ```text
 R/01_replication_analysis.Rmd
 ```
 
-in RStudio and knit the document.
+---
 
-The code contains fixed seeds for the principal stochastic procedures.
+## Data availability
 
-## Important modelling details
+The participant-level dataset is **not included in this public repository**.
 
-The validated output documents:
+This is intentional because the underlying survey data contain participant-level information and are subject to data-access and confidentiality considerations.
 
-- 80/20 stratified train/test splitting;
-- grouped LASSO feature selection;
-- logistic-regression modelling;
-- random forest with 500 trees and mtry = 6 selected by cross-validation;
-- XGBoost with the validated hyperparameter settings in the analysis code;
-- threshold selection using Youden's J on cross-validated training predictions;
-- final evaluation on the held-out test set.
+The repository therefore provides the analysis code and documentation without publicly distributing the underlying participant-level data.
 
+For information regarding data access, please refer to the associated manuscript and the `data/README.md` file.
 
-## Reproducibility and data leakage
+---
 
-The analysis separates model development from final held-out evaluation. Training-set procedures are performed before evaluation on the test set. Researchers modifying the code should preserve this separation to avoid information leakage.
+## Important scope and limitations
 
-See [`docs/reproducibility.md`](docs/reproducibility.md).
+This repository contains code and documentation for the development and **internal validation** of predictive models.
+
+The models were developed using cross-sectional survey data from the Buea Health District. Consequently:
+
+- The analysis does not establish causal relationships.
+- Predictive performance may differ in other populations or geographical settings.
+- External validation is required before assessing transportability to other regions or populations.
+- Model predictions should support, rather than replace, clinical or public-health judgement.
+
+---
+
+## Research outputs
+
+The repository supports the associated manuscript:
+
+> **Predicting parental Human papillomavirus vaccine hesitancy: development and internal validation of machine learning models**
+
+The manuscript follows the **TRIPOD+AI** reporting framework and reports discrimination, calibration, model interpretation, and internal validation.
+
+---
 
 ## Citation
 
-If you use this repository, please cite the associated manuscript and this software repository where appropriate.
+If you use this repository or its analytical code, please cite the associated study.
 
-See [`CITATION.cff`](CITATION.cff) for machine-readable citation metadata.
+Citation metadata are provided in [`CITATION.cff`](CITATION.cff).
 
-## Authors
+```text
+Alabi I.O., Bekalo D.B., Kartsonaki C., Agbor V.N.
+Predicting parental Human papillomavirus vaccine hesitancy:
+development and internal validation of machine learning models.
+```
 
-Israel Oluwamayomikun Alabi,
-Daniel Biftu Bekalo,
-Christiana Kartsonaki,
-Valirie Ndip Agbor
+---
 
-## Licence
+## License
 
-The code is released under the MIT License. The licence applies to the original code in this repository and does not grant rights to the underlying participant-level research data.
+The code in this repository is released under the **MIT License**.
+
+See [`LICENSE`](LICENSE) for details.
+
+---
+
+## Author
+
+**Israel Oluwamayomikun Alabi**
+
+MSc Data Science, African Institute for Mathematical Sciences (AIMS), Cameroon
+
+- GitHub: [israel-alabi1](https://github.com/israel-alabi1)
+- ORCID: [0009-0008-1627-4942](https://orcid.org/0009-0008-1627-4942)
+
+---
+
+## Acknowledgements
+
+The study was conducted with academic supervision and collaboration from **Christiana Kartsonaki, Valirie Ndip Agbor, and Daniel Biftu Bekalo**.
+
+The authors acknowledge the participants and the teams involved in the underlying community-based survey in Buea, Cameroon.

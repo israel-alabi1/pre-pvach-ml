@@ -1,37 +1,50 @@
-# R / RStudio
+
+# R and RStudio files
 .Rhistory
 .RData
-.Rproj.user/
 .Ruserdata
-*.Rproj
+.Rproj.user/
+.Renviron
+.Rprofile.local
 
-# R Markdown generated output
+# R Markdown / Quarto generated files
+*.knit.md
+*.utf8.md
+*_cache/
+*_files/
 *.html
 *.pdf
-*.docx
-*_files/
 
-# Participant-level / restricted research data
+# Local source data — do not publish participant-level data
 data/*.csv
-data/*.tsv
 data/*.xlsx
 data/*.xls
 data/*.sav
 data/*.dta
 data/*.rds
+data/*.parquet
 data/*.RData
+data/*.rda
 
-# Generated outputs: review before committing
-# figures/generated/
-# results/generated/
+# Local analysis outputs and intermediate files
+revision_outputs/
+results/*
+!results/README.md
 
-# OS / editors
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+# R data objects and caches
+*.rds
+*.RData
+*.rda
+*.Rhistory
 
 # Temporary files
 *.tmp
-*.log
+*.temp
 *.bak
+*~
+.DS_Store
+Thumbs.db
+
+# Editor and IDE files
+.vscode/
+.idea/

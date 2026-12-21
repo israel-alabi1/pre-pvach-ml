@@ -1,60 +1,142 @@
 ---
-title: "Predicting parental Human papillomavirus vaccine hesitancy: development and internal validation of machine learning models"
+title: "Classifying Parental HPV Vaccine Hesitancy Using Machine Learning: Model Development and Internal Validation in Buea, Cameroon"
 author: "Alabi, I. O.,  Bekalo, D. B., Kartsonaki, C., & Agbor, V. N."
-date: "(2026)"
-output: github_document
+date: "2026"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: hide
+    df_print: kable
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    latex_engine: xelatex
+    df_print: kable
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
 ---
 
-
 ```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 6, dpi = 300,
+                      out.width = "100%", fig.align = "center")
+options(width = 90)
+
+# Tables are rendered as pipe tables, which pandoc wraps to the page width in both
+# HTML and PDF output. Use in chunks with results = "asis".
+show_table <- function(x, ...) {
+  print(knitr::kable(as.data.frame(x), format = "pipe", row.names = FALSE, ...))
+  invisible(x)
+}
 ```
 
+## WORKFLOW OVERVIEW
 
-```{r repository-setup, include=FALSE}
-# Reproducibility settings
-set.seed(123)
+Knit to HTML (default, with a floating table of contents and foldable code) or to PDF
+from the Knit menu in RStudio. PDF output needs a LaTeX installation
+(`tinytex::install_tinytex()` is the simplest). Both formats use the same code, and
+the long-running steps are cached, so after the first full run either format knits
+quickly.
 
-# Create output directories if they do not already exist.
-dir.create("figures", showWarnings = FALSE)
-dir.create("results", showWarnings = FALSE)
+This document is the revised, end-to-end analysis for the manuscript. It replaces
+the single 80/20 train/test split with **repeated nested cross-validation** and
+gives all three algorithms the **same 26 predictors**.
 
-# Record the computational environment at the end of the document.
-options(width = 100)
-```
+| Part | Content | Role in manuscript |
+|---|---|---|
+| 1 | Data audit, cleaning, recoding, predictor-set definition | Methods |
+| 2 | Nested cross-validation framework (functions only) | Methods |
+| 3 | **MAIN ANALYSIS (26 predictors):** performance, ROC, calibration, decision curve analysis, SHAP, subgroup performance, odds ratios with Firth sensitivity analysis | Results / main figures |
+| 4 | **SUPPLEMENTARY ANALYSIS (19 predictors, attitudinal/trust items removed):** performance metrics and variable importance only | Supplementary file; summarised in the Discussion |
+
+The two analyses are run independently by the same function and are **not**
+compared side by side. Each writes to its own output folder.
+
+Design of the nested cross-validation:
+
+* **Outer loop:** 5-fold stratified cross-validation repeated 3 times (different
+  partitions each repeat). Every participant receives exactly one out-of-fold
+  prediction per repeat, per model.
+* **Inner loop:** one stratified 5-fold partition per outer training set, *shared*
+  by logistic regression, random forest and XGBoost. Used for hyper-parameter
+  tuning and for choosing the Youden classification threshold. The outer test fold
+  is never used for tuning, thresholding or preprocessing.
+* **Uncertainty:** full-pipeline (refit) bootstrap. Each replicate resamples
+  participants, then repeats the whole nested cross-validation (tuning, thresholds,
+  all three models) on the resample, so the intervals include the variability from
+  re-estimating the models. The interval is shifted by the estimated bootstrap bias
+  (see Part 2). Subgroup AUC intervals (Part 3) are the one exception: they are
+  conditional on the saved predictions.
+* **Runtime:** both the nested loop and the refit bootstrap are slow. Results are
+  cached (`.rds`, one file per bootstrap replicate) and re-used on later knits, and
+  an interrupted bootstrap resumes where it stopped. Set `force_rerun <- TRUE` to
+  refit everything.
 
 ## LOAD PACKAGES
 
 ```{r package}
+# MASS is loaded BEFORE dplyr so that dplyr::select() is not masked.
+# (It supplies the profile-likelihood confint() method on R < 4.4.)
+library(MASS)
 library(readr)
 library(dplyr)
 library(tidyr)
-library(skimr)
+library(tibble)
+library(forcats)
 library(car)
 library(gtsummary)
-library(mice)
 library(caret)
 library(pROC)
-library(grpreg)
 library(randomForest)
 library(xgboost)
-library(SHAPforxgboost)
 library(shapviz)
 library(ggplot2)
 library(viridis)
 library(patchwork)
-library(data.table)
-library(magrittr)
-library(forcats)
+library(binom)
 library(detectseparation)
 library(logistf)
-library(binom)
-library(MASS)
+```
+
+## CONFIGURATION
+
+```{r config}
+data_file   <- file.path("data", "HPV_vaccine_hesitancy.csv")
+output_dir  <- "revision_outputs"
+# This directory contains local intermediate files and participant-level outputs.
+# Do not commit or publicly share it; it is excluded by the repository .gitignore.
+main_dir    <- file.path(output_dir, "main_analysis_full26")
+supp_dir    <- file.path(output_dir, "supplementary_reduced19")
+for (d in c(output_dir, main_dir, supp_dir)) {
+  if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+}
+
+force_rerun   <- FALSE   # TRUE = ignore cached nested-CV results and refit everything
+outer_k       <- 5L      # outer folds
+outer_repeats <- 3L      # outer repeats
+inner_k       <- 5L      # inner folds (shared across models)
+boot_B        <- 500L    # refit-bootstrap replicates per analysis. Raising it later only runs the
+                         # extra replicates (existing ones are kept); use >= 500 for final percentile limits
+boot_seed     <- 20261103L
+boot_outer_repeats <- 1L # outer-CV repeats inside each bootstrap replicate (point estimate uses 3)
+boot_cores    <- max(1L, parallel::detectCores() - 1L)  # worker processes for the refit bootstrap
+
+# Decision curve analysis: range of threshold probabilities shown (an assumption to
+# justify in the manuscript; see the DCA section for how to interpret it)
+dca_range     <- c(0.10, 0.70)
+
+model_names <- c("Logistic regression", "Random forest", "XGBoost")
+
+set.seed(20261027)
 ```
 
 ## Variable relabeling
 
 ```{r relabel-helper}
+# Variables without an entry fall back to their raw column name.
 var_labels <- c(
   insufficient_vacc_info = "Insufficient vaccine information",
   thinks_vax_safe        = "Perceived vaccine safety",
@@ -74,109 +156,123 @@ var_labels <- c(
   age_years              = "Age (years)"
 )
 
+# Prefix-based relabelling for dummy-coded coefficient names (e.g. "religionOther")
 relabel_vars <- function(x, lookup = var_labels) {
   out <- x
   for (pat in names(lookup)) {
     hit <- grepl(paste0("^", pat), x)
     if (!any(hit)) next
-      suffix <- sub(paste0("^", pat), "", x[hit])
+    suffix <- sub(paste0("^", pat), "", x[hit])
     out[hit] <- ifelse(suffix == "", lookup[[pat]], paste0(lookup[[pat]], ": ", suffix))
   }
   out
 }
+
+# Exact relabelling for original predictor names (used for SHAP outputs)
+label_predictor <- function(x, lookup = var_labels) {
+  ifelse(x %in% names(lookup), unname(lookup[x]), x)
+}
 ```
+
+# PART 1. DATA AUDIT, CLEANING AND PREDICTOR SETS
 
 ## DATA LOADING & INITIAL INSPECTION
 
-> **Data access:** The participant-level dataset is not included in this public repository.
-> An authorised local copy of `HPV_vaccine_hesitancy.csv` is required to run the analysis.
-> Place the file in `data/HPV_vaccine_hesitancy.csv`. Do not commit participant-level data.
-
-
-> **Data access note:** The participant-level dataset is not included in this public repository.
-> To run the analysis, an authorised copy of `HPV_vaccine_hesitancy.csv` must be placed in
-> the `data/` directory. Do not commit participant-level data or other restricted research
-> information to this repository.
-
-
 ```{r data}
-data <- read_csv(file.path("data", "HPV_vaccine_hesitancy.csv"))
-str(data)
-head(data)
-```
+# Missing-value tokens are declared explicitly. The valid response "None"
+# (religion) is NOT treated as missing; only blank, NA and N/A are.
+raw <- read_csv(data_file, na = c("", "NA", "N/A"), show_col_types = FALSE,
+                name_repair = "unique")
+cat("Rows:", nrow(raw), " Columns:", ncol(raw), "\n")
+stopifnot("hesitancy" %in% names(raw), "religion" %in% names(raw))
 
-```{r}
-# Convert character columns to factors
-data <- data %>%
-  dplyr::mutate(across(where(is.character), as.factor))
-
-stopifnot(all(unique(na.omit(as.character(data$hesitancy))) %in% c("No", "Yes")))
-data$hesitancy <- factor(as.character(data$hesitancy), levels = c("No", "Yes"))
+cat("\nReligion values before cleaning (NA shown explicitly):\n")
+print(raw %>% count(religion, .drop = FALSE) %>% arrange(desc(n)))
+cat("Religion missing count:", sum(is.na(raw$religion)), "\n")
+cat("Literal 'None' count:", sum(as.character(raw$religion) == "None", na.rm = TRUE), "\n")
 ```
 
 ## DATA CLEANING
 
 ### Drop leakage / redundant variables
 ```{r}
-data <- data %>%
-  dplyr::select(-accept_hpvvax_for_child, -has_hpvvax_child,
-                -age10, -n_child5, -n_child_18,
-                -barriers_to_accept, -state_badinfo)
+leakage_or_redundant <- c("accept_hpvvax_for_child", "has_hpvvax_child",
+                          "age10", "n_child5", "n_child_18",
+                          "barriers_to_accept", "state_badinfo")
+stopifnot(all(leakage_or_redundant %in% names(raw)))
+
+analysis <- raw %>% dplyr::select(-all_of(leakage_or_redundant))
 ```
 
 ### Remove duplicates
 ```{r}
-cat("Duplicates found:", sum(duplicated(data)), "\n")
-data <- data %>% distinct()
+rows_before_dedup  <- nrow(analysis)
+duplicates_removed <- sum(duplicated(analysis))
+cat("Duplicates found:", duplicates_removed, "\n")
+analysis <- analysis %>% distinct()
 ```
 
 ## MISSING DATA
 
 ```{r}
-colSums(is.na(data))
+missing_by_variable <- sort(colSums(is.na(analysis)), decreasing = TRUE)
+print(missing_by_variable[missing_by_variable > 0])
 
 # Complete case analysis
-data <- data %>%
-  tidyr::drop_na()
+data <- analysis %>% tidyr::drop_na()
+
+stopifnot(all(unique(as.character(data$hesitancy)) %in% c("No", "Yes")))
+data$hesitancy <- factor(as.character(data$hesitancy), levels = c("No", "Yes"))
 ```
 
-
-## TRAIN / TEST SPLIT
-
+### Cohort flow and sample-size check
 ```{r}
-set.seed(123)
+cohort_flow <- tibble(
+  step = c("Raw rows", "Rows before duplicate removal", "Duplicate rows removed",
+           "Rows after duplicate removal", "Complete-case rows",
+           "Acceptant (No)", "Hesitant (Yes)"),
+  n    = c(nrow(raw), rows_before_dedup, duplicates_removed, nrow(analysis),
+           nrow(data), sum(data$hesitancy == "No"), sum(data$hesitancy == "Yes"))
+)
+print(cohort_flow)
+cat("Outcome prevalence:\n"); print(round(prop.table(table(data$hesitancy)), 4))
 
-# Stratified split
-train_idx <- createDataPartition(data$hesitancy, p = 0.80, list = FALSE)
-
-train_data <- data[ train_idx, ]
-test_data  <- data[-train_idx, ]
-
-cat("Train prevalence:\n"); print(prop.table(table(train_data$hesitancy)))
-cat("Test  prevalence:\n"); print(prop.table(table(test_data$hesitancy)))
+# Hard check against the verified cohort reported in the manuscript.
+stopifnot(nrow(data) == 1156L,
+          sum(data$hesitancy == "No")  == 615L,
+          sum(data$hesitancy == "Yes") == 541L)
 ```
 
-## MULTICOLLINEARITY CHECK (fit on TRAIN only)
+## MULTICOLLINEARITY CHECK
+
+The alias check is structural (it depends on the predictors only, not on the
+outcome), so it is run once on the complete-case data rather than inside each fold.
 
 ```{r}
-model_full <- glm(hesitancy ~ ., data = train_data, family = binomial)
+data <- data %>% mutate(across(where(is.character), as.factor))
+
+model_full <- glm(hesitancy ~ ., data = data, family = binomial)
 alias(model_full)
 ```
 
-### Remove aliased coefficients (from both train and test)
+### Remove aliased variables
 ```{r}
-train_data <- train_data %>% dplyr::select(-is_cc_severe, -hpv_causes_cc)
-test_data  <- test_data  %>% dplyr::select(-is_cc_severe, -hpv_causes_cc)
+alias_or_redundant_model_terms <- c("is_cc_severe", "hpv_causes_cc")
+stopifnot(all(alias_or_redundant_model_terms %in% names(data)))
+data <- data %>% dplyr::select(-all_of(alias_or_redundant_model_terms))
 ```
 
-### Re-fit and check Generalised VIF (TRAIN only)
+### Re-fit and check Generalised VIF
 ```{r}
-model_full2 <- glm(hesitancy ~ ., data = train_data, family = binomial)
+model_full2 <- glm(hesitancy ~ ., data = data, family = binomial)
 vif(model_full2)
 ```
 
-
 ## VARIABLE RECODING / FEATURE ENGINEERING
+
+The recoding below is a fixed, deterministic mapping (it does not learn anything
+from the outcome or from other rows), so applying it once before resampling does not
+leak information between outer folds.
 
 ```{r}
 recode_features <- function(df) {
@@ -219,142 +315,83 @@ recode_features <- function(df) {
     )
 }
 
-train_data <- recode_features(train_data)
-test_data  <- recode_features(test_data)
+data <- data %>%
+  recode_features() %>%
+  mutate(across(where(is.character), as.factor),
+         hesitancy = factor(as.character(hesitancy), levels = c("No", "Yes")))
+
+stopifnot(!anyNA(data))
 ```
 
-### (Optional but recommended) Re-check VIF after recoding
+### Re-check VIF after recoding
 ```{r}
-vif(glm(hesitancy ~ ., data = train_data, family = binomial))
+vif(glm(hesitancy ~ ., data = data, family = binomial))
 ```
 
-### Drop near-zero-variance variables (assessed on TRAIN only)
+### Near-zero-variance variables
+`nearZeroVar()` is unsupervised (it ignores the outcome), so it is assessed once on
+the full complete-case predictors. In the submitted pipeline this step removed
+`received_badinfo` (10 "Yes" vs 1,146 "No"). It is excluded here for **all** models
+and **all** resamples so that the predictor definition is identical everywhere.
+
 ```{r}
-nzv <- nearZeroVar(train_data, saveMetrics = TRUE)
+nzv <- nearZeroVar(data %>% dplyr::select(-hesitancy), saveMetrics = TRUE)
 print(nzv[nzv$nzv, , drop = FALSE])
 
-nzv_vars <- rownames(nzv)[nzv$nzv]
-if (length(nzv_vars) > 0) {
-  train_data <- train_data %>% dplyr::select(-all_of(nzv_vars))
-  test_data  <- test_data  %>% dplyr::select(-all_of(nzv_vars))
+near_zero_item <- "received_badinfo"
+stopifnot(near_zero_item %in% names(data))
+if (!setequal(rownames(nzv)[nzv$nzv], near_zero_item)) {
+  warning("nearZeroVar() flagged: ", paste(rownames(nzv)[nzv$nzv], collapse = ", "),
+          " -- expected only '", near_zero_item, "'. Check before reporting.")
 }
-cat("Dropped for near-zero variance:", paste(nzv_vars, collapse = ", "), "\n")
+cat("Counts for", near_zero_item, ":\n"); print(table(data[[near_zero_item]]))
 ```
 
-### Re-factor recoded columns
+## PREDICTOR SETS
+
 ```{r}
-factor_cols <- c("marital_status", "education", "religion", "child_vax_others",
-                  "knows_cc_vax_exist", "knows_where_get_hpvvax", "child_recommended_vax")
-factor_cols <- intersect(factor_cols, names(train_data))
+# MAIN ANALYSIS: common full set used by every model
+full_predictors <- setdiff(names(data), c("hesitancy", near_zero_item))
 
-train_data <- train_data %>% mutate(across(all_of(factor_cols), as.factor))
-test_data  <- test_data  %>% mutate(across(all_of(factor_cols), as.factor))
-```
-
-### Set reference (baseline) categories
-```{r}
-train_data <- train_data %>%
-  mutate(
-    hesitancy = as.factor(hesitancy),
-
-    # Attitudes & Trust
-    thinks_vax_safe        = fct_relevel(thinks_vax_safe,        "Safe"),
-    concern_adverse_rx     = fct_relevel(concern_adverse_rx,     "No"),
-    trust_moh              = fct_relevel(trust_moh,              "Yes"),
-    trust_vax_comps        = fct_relevel(trust_vax_comps,        "Yes"),
-    insufficient_vacc_info = fct_relevel(insufficient_vacc_info, "No"),
-    leaders_support_vax    = fct_relevel(leaders_support_vax,    "Yes"),
-    other_parents_vax      = fct_relevel(other_parents_vax,      "Yes"),
-
-    # Knowledge & Awareness
-    heard_of_cc             = fct_relevel(heard_of_cc,             "Yes"),
-    heard_of_hpv             = fct_relevel(heard_of_hpv,             "Yes"),
-    knows_where_get_hpvvax   = fct_relevel(knows_where_get_hpvvax,   "Yes"),
-    knows_cc_vax_exist       = fct_relevel(knows_cc_vax_exist,       "Yes"),
-
-    # Experience / History
-    child_vax_others          = fct_relevel(child_vax_others,          "Yes"),
-    child_recommended_vax     = fct_relevel(child_recommended_vax,     "Yes"),
-    parent_vax_any              = fct_relevel(parent_vax_any,              "Yes"),
-    chronic_d                    = fct_relevel(chronic_d,                    "No"),
-    knows_cc_case                 = fct_relevel(knows_cc_case,                 "No"),
-
-    # Socio-demographics
-    gender                          = fct_relevel(gender,                          "Male"),
-    gender_child                     = fct_relevel(gender_child,                     "Male"),
-    marital_status                   = fct_relevel(marital_status,                   "Married/Cohabiting"),
-    health_area                       = fct_relevel(health_area,                       "Molyko"),
-    employment_status                  = fct_relevel(employment_status,                  "Employed (nonmanual)"),
-    education                           = fct_relevel(education,                           "Tertiary"),
-    h_income                             = fct_relevel(h_income,                             "50 - <100"),
-    religion                              = fct_relevel(religion,                              "Pentecostal")
-  )
-
-requested_ref <- c(
-  thinks_vax_safe = "Safe", concern_adverse_rx = "No", trust_moh = "Yes",
-  trust_vax_comps = "Yes", insufficient_vacc_info = "No", leaders_support_vax = "Yes",
-  other_parents_vax = "Yes", heard_of_cc = "Yes", heard_of_hpv = "Yes",
-  knows_where_get_hpvvax = "Yes", knows_cc_vax_exist = "Yes", child_vax_others = "Yes",
-  child_recommended_vax = "Yes", parent_vax_any = "Yes", chronic_d = "No",
-  knows_cc_case = "No", gender = "Male", gender_child = "Male",
-  marital_status = "Married/Cohabiting",
-  health_area = "Molyko", employment_status = "Employed (nonmanual)",
-  education = "Tertiary", h_income = "50 - <100", religion = "Pentecostal"
+# SUPPLEMENTARY ANALYSIS: contemporaneous attitude / confidence / trust /
+# social-norm items removed
+reduced_exclusions <- c(
+  "thinks_vax_safe",        # perceived vaccine safety
+  "concern_adverse_rx",     # concern about adverse reactions
+  "trust_moh",              # trust in Ministry of Health
+  "trust_vax_comps",        # trust in vaccine companies
+  "insufficient_vacc_info", # perceived insufficient information
+  "leaders_support_vax",    # perceived leader support / social confidence
+  "other_parents_vax"       # perceived peer vaccination / social norm
 )
+stopifnot(all(reduced_exclusions %in% full_predictors))
+reduced_predictors <- setdiff(full_predictors, reduced_exclusions)
 
-ref_ok <- vapply(names(requested_ref), function(v) {
-  identical(levels(train_data[[v]])[1], requested_ref[[v]])
-}, logical(1))
+stopifnot(length(full_predictors) == 26L, length(reduced_predictors) == 19L)
 
-if (!all(ref_ok)) {
-  warning("Requested reference level was NOT applied (level not found in the data) for: ",
-          paste(names(ref_ok)[!ref_ok], collapse = ", "))
-}
-```
+cat("Full predictor set (", length(full_predictors), "):\n", sep = "")
+print(full_predictors)
+cat("\nReduced predictor set (", length(reduced_predictors), "):\n", sep = "")
+print(reduced_predictors)
 
-### Mirror the exact factor-level ordering (including reference levels) into test_data
-```{r}
-factor_cols <- names(train_data)[sapply(train_data, is.factor)]
-
-test_data <- test_data %>%
-  mutate(
-    across(
-      all_of(factor_cols),
-      ~ factor(.x, levels = levels(train_data[[cur_column()]]))
-    )
-  )
-```
-
-### Check for test-set levels absent from TRAIN
-```{r}
-unseen_levels <- sapply(
-  dplyr::select(test_data, where(is.factor)),
-  anyNA
+predictor_set_map <- tibble(
+  variable                    = full_predictors,
+  included_full_26            = TRUE,
+  included_reduced_19         = full_predictors %in% reduced_predictors,
+  reason_excluded_from_reduced = ifelse(
+    full_predictors %in% reduced_exclusions,
+    "Contemporaneous attitude/confidence/trust/social-norm item", NA_character_)
 )
-
-if (any(unseen_levels)) {
-  warning(
-    "Levels present in test but not train for: ",
-    paste(names(unseen_levels)[unseen_levels], collapse = ", ")
-  )
-}
+write_csv(predictor_set_map, file.path(output_dir, "predictor_set_map.csv"))
+write_csv(cohort_flow, file.path(output_dir, "cohort_flow.csv"))
 ```
 
-### Confirm outcome balance
-```{r}
-cat("Train prevalence:\n"); print(prop.table(table(train_data$hesitancy)))
-cat("Test  prevalence:\n"); print(prop.table(table(test_data$hesitancy)))
-```
-
-
-## EXPLORATORY ANALYSIS
-
-```{r}
-data_desc <- dplyr::bind_rows(train_data, test_data)
-```
+## EXPLORATORY ANALYSIS (full cohort, 26 predictors)
 
 ### Descriptive exploration
 ```{r}
+data_desc <- data %>% dplyr::select(hesitancy, all_of(full_predictors))
+
 tbl_summary(
   data_desc,
   by = hesitancy,
@@ -370,795 +407,1044 @@ chisq.test(table(data_desc$trust_moh,              data_desc$hesitancy))
 chisq.test(table(data_desc$insufficient_vacc_info, data_desc$hesitancy))
 ```
 
-## GROUPED LASSO — VARIABLE SELECTION
-
+### Sample Size Riley criteria (pmsampsize)
 ```{r}
-# Build model matrices
-mm_full <- model.matrix(hesitancy ~ ., data = train_data)
-
-X_train <- mm_full[, -1, drop = FALSE]
-X_test  <- model.matrix(hesitancy ~ ., data = test_data)[, -1, drop = FALSE]
-
-stopifnot(nrow(X_train) == nrow(train_data),nrow(X_test) == nrow(test_data))
-
-# Outcome representations
-y_train_fac <- train_data$hesitancy
-y_test_fac  <- test_data$hesitancy
-
-y_train_num <- as.numeric(train_data$hesitancy == "Yes")
-y_test_num  <- as.numeric(test_data$hesitancy == "Yes")
-
-# Group assignment for grouped LASSO
-group <- attr(mm_full, "assign")[-1]
-
-stopifnot(!any(is.na(group)),length(group) == ncol(X_train))
-```
-
-### Fit grouped LASSO with cross-validation
-```{r}
-set.seed(123)
-cv_grp <- cv.grpreg(X_train, y_train_num, group = group, family = "binomial")
-
-selected_coefs_min <- coef(cv_grp, lambda = cv_grp$lambda.min)
-
-cat("\n--- Non-zero coefs at lambda.min ---\n")
-print(selected_coefs_min[selected_coefs_min != 0])
-```
-
-### Programmatically derive the selected variable list
-
-```{r}
-nonzero_names <- names(selected_coefs_min)[selected_coefs_min != 0]
-nonzero_names <- setdiff(nonzero_names, "(Intercept)")
-
-predictor_terms <- attr(terms(hesitancy ~ ., data = train_data),"term.labels")
-group_lookup <- setNames(predictor_terms,seq_along(predictor_terms))
-selected_group_id <- unique(group[match(nonzero_names, colnames(X_train))])
-selected_vars <- unname(group_lookup[as.character(selected_group_id)])
-
-cat("Variables selected by grouped LASSO:\n")
-print(selected_vars)
-
-logit_formula <- reformulate(selected_vars,response = "hesitancy")
-print(logit_formula)
+library(pmsampsize)
+pmsampsize(type = "b", cstatistic = 0.85, parameters = 48, prevalence = 0.468)
 ```
 
 
-## MODEL 1: LOGISTIC REGRESSION
-
-### Fit final logistic regression model
-```{r}
-final_model <- glm(logit_formula, data = train_data, family = binomial)
-summary(final_model)
-```
-
-
-### Check for separation / quasi-complete separation
-```{r}
-# --- 1. Outcome-rate-by-level screen
-
-selected_factor_vars <- selected_vars[sapply(train_data[, selected_vars, drop = FALSE], is.factor)]
-separation_flags <- character(0)
-
-for (v in selected_factor_vars) {
-  tab <- train_data %>%
-    dplyr::count(.data[[v]], hesitancy) %>%
-    tidyr::pivot_wider(names_from = hesitancy, values_from = n, values_fill = 0) %>%
-    dplyr::mutate(rate_hesitant = round(Yes / (Yes + No), 3))
-
-  flagged <- any(tab$rate_hesitant <= 0.05 | tab$rate_hesitant >= 0.95, na.rm = TRUE)
-  if (flagged) separation_flags <- c(separation_flags, v)
-
-  cat("\nVariable:", v, if (flagged) " <-- FLAGGED: extreme prevalence difference" else "", "\n")
-  print(tab)
-}
-
-cat("\nVariables flagged for possible quasi-separation:",
-    if (length(separation_flags) > 0) paste(separation_flags, collapse = ", ") else "none", "\n")
-
-# --- 2. Formal separation diagnostic ---
-cat("\n--- Formal diagnostic: detectseparation::detect_separation() ---\n")
-sep_check <- glm(logit_formula, data = train_data, family = binomial,
-                  method = "detect_separation")
-print(sep_check)
-```
-
-### Tune optimal threshold (via cross-validated out-of-fold probabilities)
-```{r}
-ctrl_glm <- trainControl(
-  method          = "repeatedcv",
-  number          = 10,
-  repeats         = 3,
-  classProbs      = TRUE,
-  summaryFunction = twoClassSummary,
-  savePredictions = "final"
-)
-
-set.seed(123)
-logit_cv <- train(
-  logit_formula,
-  data      = train_data,
-  method    = "glm",
-  family    = "binomial",
-  trControl = ctrl_glm,
-  metric    = "ROC"
-)
-
-cv_pred_logit   <- logit_cv$pred
-roc_train_logit <- roc(cv_pred_logit$obs, cv_pred_logit$Yes, quiet = TRUE)
-
-thr_logit <- as.numeric(coords(roc_train_logit, "best", best.method = "youden")["threshold"])[1]
-cat("Optimal CV Threshold (Youden's J):", thr_logit, "\n")
-```
-
-### Evaluate model on TEST data
-```{r}
-test_prob <- predict(final_model, newdata = test_data, type = "response")
-
-roc_test <- roc(response = y_test_fac, predictor = test_prob, levels = c("No", "Yes"), direction = "<", quiet = TRUE)
-cat("Logistic Test AUC:", auc(roc_test), "\n")
-
-logit_pred <- factor(ifelse(test_prob >= thr_logit, "Yes", "No"), levels = c("No", "Yes"))
-y_test_r   <- factor(y_test_fac, levels = c("No", "Yes"))
-
-cm_logit <- confusionMatrix(logit_pred, y_test_r, positive = "Yes")
-print(cm_logit)
-```
-
-### Odds Ratios (profile-likelihood CI and profile-likelihood-ratio p-values)
-
-```{r}
-pl_ci <- confint(final_model)
-
-mm_assign    <- attr(model.matrix(final_model), "assign")
-term_labels  <- attr(terms(final_model), "term.labels")
-coef_to_term <- setNames(c("(Intercept)", term_labels)[mm_assign + 1], names(coef(final_model)))
-
-pl_anova   <- car::Anova(final_model, type = "II", test.statistic = "LR")
-term_pvals <- setNames(pl_anova$`Pr(>Chisq)`, rownames(pl_anova))
-
-lr_summary_pl <- data.frame(
-  Variable       = rownames(pl_ci),
-  Estimate       = coef(final_model)[rownames(pl_ci)],
-  Lower_CI_logit = pl_ci[, 1],
-  Upper_CI_logit = pl_ci[, 2],
-  OR             = exp(coef(final_model)[rownames(pl_ci)]),
-  Lower_CI       = exp(pl_ci[, 1]),
-  Upper_CI       = exp(pl_ci[, 2]),
-  Term           = coef_to_term[rownames(pl_ci)]
-) %>%
-  filter(Variable != "(Intercept)") %>%
-  mutate(
-    P_Value   = term_pvals[Term],
-    Predictor = relabel_vars(Variable)
-  )
-
-final_table_pl <- lr_summary_pl %>%
-  mutate(
-    `OR (95% CI, profile likelihood)` = paste0(round(OR, 3), " (", round(Lower_CI, 3), " - ", round(Upper_CI, 3), ")"),
-    `LR-test p-value`                 = ifelse(P_Value < 0.001, "< 0.001", as.character(round(P_Value, 3)))
-  ) %>%
-  arrange(desc(OR)) %>%
-  dplyr::select(Predictor, `OR (95% CI, profile likelihood)`, `LR-test p-value`)
-
-print(final_table_pl, row.names = FALSE)
-# write.csv(final_table_pl, "logistic_regression_odds_ratios_profile_likelihood.csv", row.names = FALSE)
-```
-
-## RANDOM FOREST
-
-### Tune hyperparameters
-```{r}
-train_data$hesitancy <- factor(train_data$hesitancy, levels = c("No", "Yes"))
-test_data$hesitancy  <- factor(test_data$hesitancy,  levels = c("No", "Yes"))
-
-ctrl <- trainControl(
-  method          = "repeatedcv",
-  number          = 10,
-  repeats         = 3,
-  classProbs      = TRUE,
-  summaryFunction = twoClassSummary,
-  savePredictions = "final"
-)
-
-p_predictors <- ncol(train_data) - 1  # minus the outcome column
-mtry_grid <- expand.grid(mtry = seq(2, p_predictors, by = 1))
-
-set.seed(123)
-rf_grid <- train(
-  hesitancy ~ .,
-  data       = train_data,
-  method     = "rf",
-  trControl  = ctrl,
-  tuneGrid   = mtry_grid,
-  metric     = "ROC",
-  ntree      = 500,
-  importance = TRUE
-)
-
-cat("Best mtry:", rf_grid$bestTune$mtry, "\n")
-plot(rf_grid)
-```
-
-### Find optimal threshold
-```{r}
-cv_predictions <- rf_grid$pred
-roc_train_rf   <- roc(cv_predictions$obs, cv_predictions$Yes, quiet = TRUE)
-
-thr_rf <- as.numeric(coords(roc_train_rf, "best", best.method = "youden")["threshold"])[1]
-cat("Optimal Training RF Threshold (Youden's J):", thr_rf, "\n")
-```
-
-### Evaluate model
-```{r}
-rf_prob <- predict(rf_grid, newdata = test_data, type = "prob")[, "Yes"]
-
-roc_test_rf <- roc(response = test_data$hesitancy, predictor = rf_prob, levels = c("No", "Yes"), direction = "<", quiet = TRUE)
-cat("RF Test AUC:", auc(roc_test_rf), "\n")
-
-rf_pred <- factor(ifelse(rf_prob >= thr_rf, "Yes", "No"), levels = c("No", "Yes"))
-
-cm_rf <- confusionMatrix(rf_pred, test_data$hesitancy, positive = "Yes")
-print(cm_rf)
-```
-
-### Variable importance plot
-```{r}
-imp_raw <- varImp(rf_grid, scale = TRUE)
-
-imp_df <- imp_raw$importance %>%
-  tibble::rownames_to_column("Variable") %>%
-  dplyr::select(Variable, Importance = Yes) %>%
-  dplyr::arrange(dplyr::desc(Importance)) %>%
-  dplyr::slice_head(n = 12) %>%
-  dplyr::mutate(Clean_Variable = relabel_vars(Variable))
-
-ggplot(imp_df, aes(x = reorder(Clean_Variable, Importance), y = Importance, fill = Importance)) +
-  geom_col(width = 0.65, color = "white", lwd = 0.2) +
-  coord_flip() +
-  scale_fill_viridis(option = "D", direction = -1) +
-  labs(
-    title    = "Variable Importance — Random Forest",
-    subtitle = "Top 12 predictors of HPV vaccine hesitancy",
-    x        = NULL,
-    y        = "Relative Importance Score (0 - 100)"
-  ) +
-  theme_classic(base_size = 13) +
-  theme(
-    plot.title         = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
-    plot.subtitle      = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
-    legend.position    = "none",
-    panel.grid.major.x = element_line(color = "grey90", linewidth = 0.4),
-    axis.text.y        = element_text(face = "bold", color = "black")
-  )
-```
-
-
-
-## XGBOOST
-
-```{r}
-X_train_xgb <- X_train
-X_test_xgb  <- X_test
-storage.mode(X_train_xgb) <- "numeric"
-storage.mode(X_test_xgb)  <- "numeric"
-
-y_train_xgb <- y_train_num
-y_test_xgb  <- y_test_num
-
-dtrain <- xgb.DMatrix(X_train_xgb, label = y_train_xgb)
-dtest  <- xgb.DMatrix(X_test_xgb,  label = y_test_xgb)
-```
-
-### Tune hyperparameters
-```{r}
-xgb_params <- list(
-  objective        = "binary:logistic",
-  eval_metric      = "auc",
-  eta              = 0.05,
-  max_depth        = 4,
-  min_child_weight = 5,
-  subsample        = 0.8,
-  colsample_bytree = 0.8,
-  gamma            = 0.5
-)
-
-set.seed(123)
-cv_xgb <- xgb.cv(
-  params                = xgb_params,
-  data                  = dtrain,
-  nrounds               = 500,
-  nfold                 = 5,
-  early_stopping_rounds = 30,
-  maximize              = TRUE,
-  prediction            = TRUE,
-  verbose               = 0
-)
-
-eval_log <- cv_xgb$evaluation_log
-best_iter <- if (!is.null(cv_xgb$best_iteration)) {
-  cv_xgb$best_iteration
-} else {
-  eval_log$iter[which.max(eval_log$test_auc_mean)]
-}
-
-set.seed(123)
-final_xgb <- xgb.train(
-  params  = xgb_params,
-  data    = dtrain,
-  nrounds = best_iter,
-  verbose = 0
-)
-```
-
-### Find optimal threshold
-```{r}
-cv_probs <- as.vector(cv_xgb$pred)
-
-if (length(y_train_xgb) != length(cv_probs)) {
-  cv_probs <- predict(final_xgb, dtrain)
-}
-
-roc_train_xgb <- roc(y_train_xgb, cv_probs, quiet = TRUE)
-thr_xgb <- as.numeric(coords(roc_train_xgb, "best", best.method = "youden")["threshold"])[1]
-cat("Optimal Training XGBoost Threshold (Youden's J):", thr_xgb, "\n")
-```
-
-### Evaluate model
-```{r}
-xgb_prob <- predict(final_xgb, dtest)
-
-roc_test_xgb <- roc(response = test_data$hesitancy, predictor = xgb_prob, levels = c("No", "Yes"), direction = "<", quiet = TRUE)
-cat("XGBoost Test AUC:", auc(roc_test_xgb), "\n")
-
-xgb_pred <- factor(ifelse(xgb_prob >= thr_xgb, "Yes", "No"), levels = c("No", "Yes"))
-
-cm_xgb <- confusionMatrix(xgb_pred, test_data$hesitancy, positive = "Yes")
-print(cm_xgb)
-```
-
-### Variable importance plot
-```{r}
-importance_matrix <- xgb.importance(feature_names = colnames(X_train_xgb), model = final_xgb)
-
-xgb_imp_df <- as.data.frame(importance_matrix) %>%
-  rename(Variable = Feature, Importance = Gain) %>%
-  mutate(Importance = Importance * 100) %>%
-  slice_head(n = 12) %>%
-  mutate(Clean_Variable = relabel_vars(Variable))
-
-ggplot(xgb_imp_df, aes(x = reorder(Clean_Variable, Importance), y = Importance, fill = Importance)) +
-  geom_col(width = 0.65, color = "white", lwd = 0.2) +
-  coord_flip() +
-  scale_fill_viridis(option = "E", direction = -1) +
-  labs(
-    title    = "Variable Importance — XGBoost",
-    subtitle = "Top 12 predictors based on Information Gain",
-    x        = NULL,
-    y        = "Information Gain Contribution (%)"
-  ) +
-  theme_classic(base_size = 13) +
-  theme(
-    plot.title         = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
-    plot.subtitle      = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
-    legend.position    = "none",
-    panel.grid.major.x = element_line(color = "grey90", linewidth = 0.4),
-    axis.text.y        = element_text(face = "bold", color = "black")
-  )
-```
-
-
-## SHAP EXPLAINABILITY
-```{r}
-shap_contrib <- predict(final_xgb, X_test_xgb, predcontrib = TRUE)
-
-shap_baseline <- mean(shap_contrib[, ncol(shap_contrib)])
-sv <- shapviz(shap_contrib[, -ncol(shap_contrib), drop = FALSE], X = X_test_xgb, baseline = shap_baseline)
-
-colnames(sv$S) <- relabel_vars(colnames(sv$S))
-colnames(sv$X) <- colnames(sv$S)
-```
-
-### SHAP global importance (bar)
-```{r}
-sv_importance(sv, kind = "bar", max_display = 15) +
-  labs(title = "SHAP Feature Importance (Top 15)",
-       x = "Mean |SHAP value|", y = "Predictor") +
-  theme_classic(base_size = 13) +
-  theme(plot.title = element_text(face = "bold"),
-        axis.text  = element_text(color = "black"))
-```
-
-### SHAP beeswarm summary
-```{r}
-sv_importance(sv, kind = "beeswarm", max_display = 12) +
-  labs(
-    title    = "SHAP Beeswarm Impact Distribution",
-    subtitle = "Directional effects of top 12 features on vaccine hesitancy predictions",
-    x        = "SHAP Value (Impact on Model output log-odds)"
-  ) +
-  theme_classic(base_size = 13) +
-  theme(
-    plot.title    = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
-    plot.subtitle = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
-    axis.text.y   = element_text(face = "bold", color = "black"),
-    legend.text   = element_text(size = 9)
-  )
-```
-
-### SHAP dependence plots
-```{r}
-all_names <- colnames(sv$X)
-
-v_info <- all_names[grep("insufficient",        all_names, ignore.case = TRUE)[1]]
-v_safe <- all_names[grep("safety",               all_names, ignore.case = TRUE)[1]]
-v_moh  <- all_names[grep("ministry of health",   all_names, ignore.case = TRUE)[1]]
-v_age  <- all_names[grep("^age",                 all_names, ignore.case = TRUE)[1]]
-
-stopifnot(!anyNA(c(v_info, v_safe, v_moh, v_age)))
-
-p1 <- sv_dependence(sv, v = v_info, color_var = v_moh) +
-  labs(y = "SHAP Value", x = "Insufficient Information Status") +
-  theme_classic(base_size = 11) +
-  theme(axis.text.x = element_text(face = "bold"))
-
-p2 <- sv_dependence(sv, v = v_safe, color_var = v_info) +
-  labs(y = "SHAP Value", x = "Perceived Safety Status") +
-  theme_classic(base_size = 11) +
-  theme(axis.text.x = element_text(face = "bold"))
-
-p3 <- sv_dependence(sv, v = v_moh, color_var = v_info) +
-  labs(y = "SHAP Value", x = "Trust in MoH Status") +
-  theme_classic(base_size = 11) +
-  theme(axis.text.x = element_text(face = "bold"))
-
-p4 <- sv_dependence(sv, v = v_age, color_var = v_moh) +
-  labs(y = "SHAP Value", x = "Age (Years)") +
-  theme_classic(base_size = 11)
-
-final_grid <- (p1 | p2) / (p3 | p4)
-
-final_grid + plot_annotation(
-  title    = "SHAP Partial Dependence Profiling",
-  subtitle = "Granular tracking of specific public health attributes against vaccine hesitancy risk",
-  theme    = theme(
-    plot.title    = element_text(face = "bold", size = 16, margin = ggplot2::margin(b = 4)),
-    plot.subtitle = element_text(size = 11, color = "grey30")
-  )
-)
-```
-
-### Waterfall plots
-```{r}
-i_high <- which.max(xgb_prob)   # highest predicted probability of hesitancy
-i_low  <- which.min(xgb_prob)   # lowest predicted probability of hesitancy
-
-sv_waterfall(sv, row_id = i_high) + labs(title = paste("Most Hesitant (Row:", i_high, ")"))
-sv_waterfall(sv, row_id = i_low)  + labs(title = paste("Least Hesitant (Row:", i_low, ")"))
-```
-
-## MODEL COMPARISON
-
-```{r}
-compute_metrics_with_ci <- function(test_probs, test_preds, true_labels, positive_class = "Yes") {
-
-  true_labels <- factor(true_labels, levels = c("No", "Yes"))
-  test_preds  <- factor(test_preds,  levels = c("No", "Yes"))
-
-  cm <- confusionMatrix(test_preds, true_labels, positive = positive_class)
-
-  counts <- cm$table
-  negative_class <- setdiff(levels(true_labels),positive_class)
-
-  TP <- counts[positive_class, positive_class]
-  FP <- counts[positive_class, negative_class]
-  FN <- counts[negative_class, positive_class]
-  TN <- counts[negative_class, negative_class]
-
-  total_cases <- TP + FP + FN + TN
-  actual_pos  <- TP + FN
-  actual_neg  <- TN + FP
-
-  # 1. AUC-ROC CI (DeLong)
-  roc_obj <- roc(true_labels, test_probs, quiet = TRUE)
-  auc_val <- as.numeric(auc(roc_obj))
-  auc_ci  <- as.numeric(ci.auc(roc_obj, method = "delong"))
-
-  # 2. Accuracy CI (Clopper-Pearson)
-  acc_val <- cm$overall["Accuracy"]
-  acc_ci  <- binom::binom.confint(TP + TN, total_cases, conf.level = 0.95, method = "exact")
-
-  # 3. Sensitivity CI (Clopper-Pearson)
-  sens_val <- cm$byClass["Sensitivity"]
-  sens_ci  <- binom::binom.confint(TP, actual_pos, conf.level = 0.95, method = "exact")
-
-  # 4. Specificity CI (Clopper-Pearson)
-  spec_val <- cm$byClass["Specificity"]
-  spec_ci  <- binom::binom.confint(TN, actual_neg, conf.level = 0.95, method = "exact")
-
-  # 5. F1-Score CI (bootstrap, 2000 resamples)
-  f1_val <- cm$byClass["F1"]
-
-  set.seed(42)
-  B <- 2000
-  boot_f1s <- numeric(B)
-
-  for (i in 1:B) {
-    boot_idx <- sample(seq_along(true_labels), replace = TRUE)
-    b_true   <- true_labels[boot_idx]
-    b_pred   <- test_preds[boot_idx]
-    b_cm     <- table(Predicted = b_pred, Actual = b_true)
-
-    b_TP <- tryCatch(b_cm["Yes", "Yes"], error = function(e) 0)
-    b_FP <- tryCatch(b_cm["Yes", "No"],  error = function(e) 0)
-    b_FN <- tryCatch(b_cm["No", "Yes"],  error = function(e) 0)
-
-    precision <- if ((b_TP + b_FP) == 0) 0 else b_TP / (b_TP + b_FP)
-    recall    <- if ((b_TP + b_FN) == 0) 0 else b_TP / (b_TP + b_FN)
-
-    boot_f1s[i] <- if ((precision + recall) == 0) 0 else 2 * (precision * recall) / (precision + recall)
+# PART 2. NESTED CROSS-VALIDATION FRAMEWORK
+
+This part only defines functions. Nothing is fitted until Part 3 (main analysis)
+and Part 4 (supplementary analysis) call `run_nested_cv()`.
+
+## Inner-fold, threshold and tuning helpers
+
+```{r nested-helpers}
+# Custom summary: ROC explicitly targets "Yes" (hesitant).
+roc_summary_yes <- function(dat, lev = NULL, model = NULL) {
+  obs <- factor(dat$obs, levels = c("No", "Yes"))
+  prob_yes <- dat[["Yes"]]
+  if (length(unique(obs[!is.na(prob_yes)])) < 2 || all(is.na(prob_yes))) {
+    return(c(ROC = NA_real_, Sens = NA_real_, Spec = NA_real_))
   }
-  f1_ci <- quantile(boot_f1s, probs = c(0.025, 0.975), na.rm = TRUE)
+  rr <- pROC::roc(obs, prob_yes, levels = c("No", "Yes"), direction = "<", quiet = TRUE)
+  pred_yes <- prob_yes >= 0.5
+  y_yes <- obs == "Yes"
+  sens <- if (sum(y_yes) > 0) sum(pred_yes & y_yes, na.rm = TRUE) / sum(y_yes) else NA_real_
+  spec <- if (sum(!y_yes) > 0) sum(!pred_yes & !y_yes, na.rm = TRUE) / sum(!y_yes) else NA_real_
+  c(ROC = as.numeric(pROC::auc(rr)), Sens = sens, Spec = spec)
+}
 
-  fmt <- function(val, lower, upper) {
-    paste0(round(val, 3), " (", round(lower, 3), " - ", round(upper, 3), ")")
+# One stratified inner-fold partition per outer training set. The same indices are
+# passed to caret (logistic regression, random forest) and to native XGBoost.
+# Stratified folds that keep all copies of the same participant together.
+# Used only by the refit bootstrap, where a resample contains duplicated
+# participants and a duplicate must never sit in both a training and a test fold.
+grouped_folds <- function(outcome, groups, k) {
+  ug <- unique(groups)
+  fu <- caret::createFolds(outcome[match(ug, groups)], k = k,
+                           list = TRUE, returnTrain = FALSE)
+  lapply(fu, function(i) which(groups %in% ug[i]))
+}
+
+make_shared_inner_folds <- function(train_df, k = 5L, seed = 123L, groups = NULL) {
+  set.seed(seed)
+  validation_indices <- if (is.null(groups)) {
+    caret::createFolds(train_df$hesitancy, k = k, list = TRUE, returnTrain = FALSE)
+  } else {
+    grouped_folds(train_df$hesitancy, groups, k)
+  }
+  training_indices <- lapply(validation_indices,
+                             function(v) setdiff(seq_len(nrow(train_df)), v))
+  names(training_indices) <- names(validation_indices)
+
+  all_valid <- unlist(validation_indices, use.names = FALSE)
+  expected_rows <- seq_len(nrow(train_df))
+  if (length(all_valid) != nrow(train_df) || anyDuplicated(all_valid) ||
+      !setequal(all_valid, expected_rows)) {
+    stop("Inner validation folds do not partition the outer-training rows exactly once.")
+  }
+  for (j in seq_along(validation_indices)) {
+    if (length(intersect(training_indices[[j]], validation_indices[[j]])) > 0L ||
+        !setequal(c(training_indices[[j]], validation_indices[[j]]), expected_rows)) {
+      stop("Invalid inner training/validation indices in fold ", j, ".")
+    }
+  }
+  list(index = training_indices, indexOut = validation_indices)
+}
+
+make_inner_control <- function(folds) {
+  caret::trainControl(
+    method = "cv", number = length(folds$index),
+    index = folds$index, indexOut = folds$indexOut,
+    classProbs = TRUE, summaryFunction = roc_summary_yes,
+    savePredictions = "final", allowParallel = FALSE, verboseIter = FALSE
+  )
+}
+
+# Fail early if an inner validation fold contains a factor level absent from its
+# inner training fold.
+audit_shared_inner_levels <- function(train_df, predictors, folds) {
+  issues <- list()
+  for (fold_id in seq_along(folds$indexOut)) {
+    fit_idx   <- folds$index[[fold_id]]
+    valid_idx <- folds$indexOut[[fold_id]]
+    for (v in predictors) {
+      if (!is.factor(train_df[[v]])) next
+      fit_values   <- unique(as.character(train_df[[v]][fit_idx]))
+      valid_values <- unique(as.character(train_df[[v]][valid_idx]))
+      unseen <- setdiff(valid_values[!is.na(valid_values)], fit_values[!is.na(fit_values)])
+      if (length(unseen)) {
+        issues[[length(issues) + 1L]] <- data.frame(
+          inner_fold = fold_id, predictor = v,
+          unseen_levels = paste(unseen, collapse = "; "))
+      }
+    }
+  }
+  if (length(issues)) {
+    print(dplyr::bind_rows(issues))
+    stop("Shared inner-fold audit failed: validation-only categorical levels detected.")
+  }
+  invisible(TRUE)
+}
+
+# Each outer-training observation must receive exactly one inner out-of-fold probability.
+assert_inner_oof <- function(inner_pred, n_train, model_name) {
+  if (is.null(inner_pred) || !nrow(inner_pred) ||
+      !all(c("obs", "Yes", "rowIndex") %in% names(inner_pred))) {
+    stop("Missing required inner out-of-fold fields for ", model_name, ".")
+  }
+  row_ids <- as.integer(inner_pred$rowIndex)
+  if (nrow(inner_pred) != n_train || anyNA(row_ids) ||
+      anyDuplicated(row_ids) || !setequal(row_ids, seq_len(n_train))) {
+    stop("Inner out-of-fold predictions do not cover each outer-training observation ",
+         "exactly once for ", model_name, ".")
+  }
+  if (any(!is.finite(inner_pred$Yes))) {
+    stop("Non-finite inner out-of-fold probabilities for ", model_name, ".")
+  }
+  if (length(unique(inner_pred$obs)) < 2L) {
+    stop("Inner out-of-fold predictions do not contain both outcome classes for ", model_name, ".")
+  }
+  invisible(TRUE)
+}
+
+# Youden-optimal threshold from INNER out-of-fold probabilities only.
+get_youden_threshold <- function(obs, p_yes) {
+  rr <- pROC::roc(obs, p_yes, levels = c("No", "Yes"), direction = "<", quiet = TRUE)
+  out <- pROC::coords(rr, x = "best", best.method = "youden",
+                      ret = "threshold", transpose = FALSE)
+  threshold <- suppressWarnings(as.numeric(out[[1]]))
+  if (!length(threshold) || !is.finite(threshold[1])) return(0.5)
+  threshold[1]
+}
+
+# Modest tuning grids, searched only inside each outer training set.
+make_rf_grid <- function(train_df, predictors) {
+  mm <- model.matrix(reformulate(predictors), data = train_df)
+  p <- max(1L, ncol(mm) - 1L)
+  vals <- unique(pmax(1L, pmin(p, c(2L, floor(sqrt(p)), floor(p / 3)))))
+  expand.grid(mtry = vals)
+}
+
+make_xgb_grid <- function() {
+  expand.grid(
+    nrounds = c(150L, 300L), max_depth = c(2L, 4L), eta = 0.05, gamma = 0,
+    colsample_bytree = 0.8, min_child_weight = 1, subsample = 0.8
+  )
+}
+```
+
+## Native XGBoost with nested tuning and fold-level SHAP
+
+The native `xgboost` API is used (rather than caret's `xgbTree` adapter), with the
+same inner folds as the other two models. SHAP contributions for the held-out outer
+fold are computed on the log-odds scale and summed over the dummy columns of each
+original predictor.
+
+```{r xgb-nested}
+make_xgb_design <- function(df, predictors, expected_columns = NULL) {
+  mm <- model.matrix(reformulate(predictors), data = df)
+  if ("(Intercept)" %in% colnames(mm)) {
+    mm <- mm[, colnames(mm) != "(Intercept)", drop = FALSE]
+  }
+  if (is.null(expected_columns)) return(mm)
+  absent <- setdiff(expected_columns, colnames(mm))
+  extra  <- setdiff(colnames(mm), expected_columns)
+  if (length(extra)) mm <- mm[, setdiff(colnames(mm), extra), drop = FALSE]
+  if (length(absent)) {
+    add <- matrix(0, nrow = nrow(mm), ncol = length(absent),
+                  dimnames = list(NULL, absent))
+    mm <- cbind(mm, add)
+  }
+  mm[, expected_columns, drop = FALSE]
+}
+
+xgb_auc <- function(obs, prob) {
+  if (length(unique(obs)) < 2L || any(!is.finite(prob))) return(NA_real_)
+  as.numeric(pROC::auc(pROC::roc(factor(obs, levels = c("No", "Yes")), prob,
+                                 levels = c("No", "Yes"), direction = "<", quiet = TRUE)))
+}
+
+fit_xgb_nested <- function(train_df, test_df, predictors, seed, inner_folds,
+                           compute_shap = TRUE) {
+  set.seed(seed)
+  validation_folds <- inner_folds$indexOut
+  grid <- make_xgb_grid()
+  tuning_rows <- vector("list", nrow(grid))
+  oof_by_grid <- vector("list", nrow(grid))
+
+  for (g in seq_len(nrow(grid))) {
+    oof <- rep(NA_real_, nrow(train_df))
+    fold_auc <- rep(NA_real_, length(validation_folds))
+    for (j in seq_along(validation_folds)) {
+      valid_idx <- validation_folds[[j]]
+      fit_idx   <- inner_folds$index[[j]]
+      tr <- train_df[fit_idx, , drop = FALSE]
+      va <- train_df[valid_idx, , drop = FALSE]
+      x_tr <- make_xgb_design(tr, predictors)
+      x_va <- make_xgb_design(va, predictors, expected_columns = colnames(x_tr))
+      dtr <- xgboost::xgb.DMatrix(data = x_tr, label = as.integer(tr$hesitancy == "Yes"))
+      dva <- xgboost::xgb.DMatrix(data = x_va)
+      params <- list(
+        objective = "binary:logistic", eval_metric = "auc",
+        eta = grid$eta[g], max_depth = grid$max_depth[g], gamma = grid$gamma[g],
+        colsample_bytree = grid$colsample_bytree[g],
+        min_child_weight = grid$min_child_weight[g], subsample = grid$subsample[g],
+        nthread = 1
+      )
+      fit <- xgboost::xgb.train(params = params, data = dtr,
+                                nrounds = grid$nrounds[g], verbose = 0)
+      pred <- as.numeric(predict(fit, dva))
+      oof[valid_idx] <- pred
+      fold_auc[j] <- xgb_auc(va$hesitancy, pred)
+    }
+    tuning_rows[[g]] <- tibble(
+      grid_id = g, nrounds = grid$nrounds[g], max_depth = grid$max_depth[g],
+      eta = grid$eta[g], mean_inner_auc = mean(fold_auc, na.rm = TRUE),
+      sd_inner_auc = sd(fold_auc, na.rm = TRUE))
+    oof_by_grid[[g]] <- oof
   }
 
-  data.frame(
-    Metric = c("AUC-ROC", "Accuracy", "Sensitivity", "Specificity", "F1-Score"),
-    Estimate_and_95_CI = c(
-      fmt(auc_val,  auc_ci[1],     auc_ci[3]),
-      fmt(acc_val,  acc_ci$lower,  acc_ci$upper),
-      fmt(sens_val, sens_ci$lower, sens_ci$upper),
-      fmt(spec_val, spec_ci$lower, spec_ci$upper),
-      fmt(f1_val,   f1_ci[1],      f1_ci[2])
-    )
+  tuning <- bind_rows(tuning_rows)
+  if (!any(is.finite(tuning$mean_inner_auc))) {
+    stop("All native XGBoost inner-CV AUC values are missing.")
+  }
+  best_id <- tuning$grid_id[which.max(tuning$mean_inner_auc)]
+  best <- grid[best_id, , drop = FALSE]
+  inner_pred <- tibble(
+    rowIndex = seq_len(nrow(train_df)),
+    obs = factor(train_df$hesitancy, levels = c("No", "Yes")),
+    Yes = oof_by_grid[[best_id]])
+  if (any(!is.finite(inner_pred$Yes))) {
+    stop("Selected XGBoost configuration did not produce complete inner out-of-fold probabilities.")
+  }
+
+  # Final fit on the whole outer-training set with the selected configuration
+  x_train <- make_xgb_design(train_df, predictors)
+  x_test  <- make_xgb_design(test_df, predictors, expected_columns = colnames(x_train))
+  dtrain <- xgboost::xgb.DMatrix(data = x_train, label = as.integer(train_df$hesitancy == "Yes"))
+  dtest  <- xgboost::xgb.DMatrix(data = x_test)
+  final_params <- list(
+    objective = "binary:logistic", eval_metric = "auc",
+    eta = best$eta, max_depth = best$max_depth, gamma = best$gamma,
+    colsample_bytree = best$colsample_bytree,
+    min_child_weight = best$min_child_weight, subsample = best$subsample, nthread = 1)
+  final_fit <- xgboost::xgb.train(params = final_params, data = dtrain,
+                                  nrounds = best$nrounds, verbose = 0)
+
+  # SHAP for the held-out outer fold (log-odds scale; last column = bias term).
+  # Skipped (compute_shap = FALSE) inside the refit bootstrap, where it is not needed.
+  shap_long <- NULL; shap_bias_df <- NULL; max_additivity_error <- NA_real_
+  if (compute_shap) {
+  shap_matrix <- as.matrix(predict(final_fit, dtest, predcontrib = TRUE))
+  if (ncol(shap_matrix) != ncol(x_test) + 1L) {
+    stop("Unexpected SHAP matrix dimensions: expected ", ncol(x_test) + 1L,
+         " columns but received ", ncol(shap_matrix), ".")
+  }
+  shap_encoded <- shap_matrix[, seq_len(ncol(x_test)), drop = FALSE]
+  shap_bias    <- shap_matrix[, ncol(shap_matrix)]
+
+  # Additivity check against the raw model margin
+  raw_margin <- as.numeric(predict(final_fit, dtest, outputmargin = TRUE))
+  max_additivity_error <- max(abs(raw_margin - rowSums(shap_matrix)))
+  if (!is.finite(max_additivity_error) || max_additivity_error > 1e-4) {
+    stop("SHAP additivity check failed. Maximum absolute error: ",
+         signif(max_additivity_error, 6))
+  }
+
+  # Map dummy columns back to the original predictors and sum their contributions
+  form <- reformulate(predictors)
+  mm_map <- model.matrix(form, data = train_df)
+  assignment  <- attr(mm_map, "assign")
+  term_labels <- attr(terms(form), "term.labels")
+  keep_columns <- colnames(mm_map) != "(Intercept)"
+  feature_map <- data.frame(
+    encoded_feature = colnames(mm_map)[keep_columns],
+    predictor = term_labels[assignment[keep_columns]],
+    stringsAsFactors = FALSE)
+  if (!identical(feature_map$encoded_feature, colnames(x_train))) {
+    stop("SHAP feature map does not match the XGBoost design-matrix columns.")
+  }
+
+  shap_long <- dplyr::bind_rows(lapply(predictors, function(variable) {
+    encoded_idx <- which(feature_map$predictor == variable)
+    if (!length(encoded_idx)) stop("No encoded columns found for predictor: ", variable)
+    data.frame(
+      row_index = seq_len(nrow(test_df)), predictor = variable,
+      feature_value = as.character(test_df[[variable]]),
+      shap_value = rowSums(shap_encoded[, encoded_idx, drop = FALSE]),
+      stringsAsFactors = FALSE)
+  }))
+  shap_bias_df <- data.frame(row_index = seq_len(nrow(test_df)), shap_bias = shap_bias)
+  }  # end if (compute_shap)
+
+  list(
+    inner_pred = inner_pred,
+    test_prob = as.numeric(predict(final_fit, dtest)),
+    best_parameters = tibble(
+      nrounds = best$nrounds, max_depth = best$max_depth, eta = best$eta,
+      gamma = best$gamma, colsample_bytree = best$colsample_bytree,
+      min_child_weight = best$min_child_weight, subsample = best$subsample,
+      mean_inner_auc = tuning$mean_inner_auc[best_id]),
+    shap_values = shap_long,
+    shap_bias = shap_bias_df,
+    shap_additivity_error = max_additivity_error
   )
 }
 
-metrics_lr <- compute_metrics_with_ci(test_prob, logit_pred, test_data$hesitancy)
-metrics_rf <- compute_metrics_with_ci(rf_prob, rf_pred, test_data$hesitancy)
-metrics_xgb <- compute_metrics_with_ci(xgb_prob, xgb_pred, test_data$hesitancy)
-
-unified_table <- data.frame(
-  Metric              = metrics_lr$Metric,
-  Logistic_Regression = metrics_lr$Estimate_and_95_CI,
-  Random_Forest       = metrics_rf$Estimate_and_95_CI,
-  XGBoost             = metrics_xgb$Estimate_and_95_CI
-)
-
-print(unified_table)
+fit_one_model <- function(model_name, train_df, predictors, seed, inner_control,
+                          rf_importance = TRUE) {
+  set.seed(seed)
+  form <- reformulate(predictors, response = "hesitancy")
+  if (model_name == "Logistic regression") {
+    return(caret::train(form, data = train_df, method = "glm", family = binomial(),
+                        trControl = inner_control, metric = "ROC"))
+  }
+  if (model_name == "Random forest") {
+    return(caret::train(form, data = train_df, method = "rf",
+                        tuneGrid = make_rf_grid(train_df, predictors),
+                        trControl = inner_control, metric = "ROC",
+                        ntree = 500, importance = rf_importance))
+  }
+  stop("XGBoost is fitted by fit_xgb_nested(), not caret::train().")
+}
 ```
 
+## Repeated nested cross-validation runner
 
-```{r}
-library(pROC)
+`run_nested_cv()` is called once per predictor set. `set_index` only feeds the
+random-seed arithmetic (1 = full set, 2 = reduced set), so that each analysis has
+reproducible and distinct seeds regardless of the order in which they are run.
 
-# ---------------------------------------------------------
-# 1. Create ROC objects for the three models
-# ---------------------------------------------------------
+```{r nested-runner}
+run_nested_cv <- function(set_name, set_index, predictors, data, out_dir,
+                          outer_k = 5L, outer_repeats = 3L, inner_k = 5L,
+                          model_names = c("Logistic regression", "Random forest", "XGBoost"),
+                          force = FALSE,
+                          # Arguments below are used only by the refit bootstrap; the
+                          # defaults reproduce the main/supplementary analyses exactly.
+                          group_id = NULL, compute_shap = TRUE, write_outputs = TRUE,
+                          seed_offset = 0L, verbose = TRUE, rf_importance = TRUE,
+                          progress_file = NULL, progress_tag = "") {
 
-roc_lr <- roc_test
-roc_rf <- roc_test_rf
-roc_xgb <- roc_test_xgb
+  cache_file <- if (write_outputs) file.path(out_dir, paste0("nested_cv_results_", set_name, ".rds")) else NA_character_
+  if (write_outputs && file.exists(cache_file) && !force) {
+    cached <- readRDS(cache_file)
+    if (identical(cached$predictors, predictors) && identical(cached$n, nrow(data))) {
+      cat("Loaded cached nested-CV results for", set_name, "from", cache_file, "\n")
+      return(cached)
+    }
+    cat("Cache for", set_name, "does not match the current data/predictors; refitting.\n")
+  }
 
-# ---------------------------------------------------------
-# 2. Pairwise DeLong tests
-# ---------------------------------------------------------
+  if (verbose) cat("\nFEATURE SET:", set_name, "| predictors:", length(predictors), "\n")
+  preds <- list(); thr <- list(); shap_vals <- list(); shap_bias_l <- list()
+  shap_diag <- list(); xgb_par <- list()
 
-# Logistic Regression vs Random Forest
-delong_lr_rf <- roc.test(
-  roc_lr,
-  roc_rf,
-  method = "delong",
-  paired = TRUE
-)
+  for (rep_id in seq_len(outer_repeats)) {
+    set.seed(5000 + rep_id + seed_offset)
+    assessment_folds <- if (is.null(group_id)) {
+      caret::createFolds(data$hesitancy, k = outer_k, list = TRUE, returnTrain = FALSE)
+    } else {
+      grouped_folds(data$hesitancy, group_id, outer_k)
+    }
 
-# Logistic Regression vs XGBoost
-delong_lr_xgb <- roc.test(
-  roc_lr,
-  roc_xgb,
-  method = "delong",
-  paired = TRUE
-)
+    for (fold_id in seq_along(assessment_folds)) {
+      assessment_idx <- assessment_folds[[fold_id]]
+      outer_train <- data[-assessment_idx, c("hesitancy", predictors), drop = FALSE]
+      outer_test  <- data[assessment_idx,  c("hesitancy", predictors), drop = FALSE]
 
-# Random Forest vs XGBoost
-delong_rf_xgb <- roc.test(
-  roc_rf,
-  roc_xgb,
-  method = "delong",
-  paired = TRUE
-)
+      # Common factor levels so all algorithms receive identical inputs
+      for (v in predictors) {
+        if (is.factor(data[[v]])) {
+          outer_train[[v]] <- factor(outer_train[[v]], levels = levels(data[[v]]))
+          outer_test[[v]]  <- factor(outer_test[[v]],  levels = levels(data[[v]]))
+        }
+      }
 
+      # One shared inner-fold partition for every model on this outer split
+      inner_seed <- 200000 + rep_id * 1000 + fold_id * 10 + set_index * 100 + seed_offset
+      shared_inner_folds <- make_shared_inner_folds(
+        outer_train, k = inner_k, seed = inner_seed,
+        groups = if (is.null(group_id)) NULL else group_id[-assessment_idx])
+      audit_shared_inner_levels(outer_train, predictors, shared_inner_folds)
+      inner_control <- make_inner_control(shared_inner_folds)
 
-# ---------------------------------------------------------
-# 3. Extract test statistic and p-value
-# ---------------------------------------------------------
-auc_lr  <- as.numeric(auc(roc_lr))
-auc_rf  <- as.numeric(auc(roc_rf))
-auc_xgb <- as.numeric(auc(roc_xgb))
+      for (model_id in seq_along(model_names)) {
+        model_name <- model_names[model_id]
+        seed <- 100000 + rep_id * 1000 + fold_id * 10 + model_id + set_index * 100 + seed_offset
+        if (verbose) cat("Repeat", rep_id, "fold", fold_id, "-", set_name, "-", model_name, "\n")
 
-auc_comparison <- data.frame(
-  Comparison = c("Logistic Regression vs Random Forest", "Logistic Regression vs XGBoost", "Random Forest vs XGBoost"),
-  AUC_1 = c(auc_lr, auc_lr, auc_rf),
-  AUC_2 = c(auc_rf,auc_xgb,auc_xgb),
-  DeLong_Z = c(as.numeric(delong_lr_rf$statistic), as.numeric(delong_lr_xgb$statistic), as.numeric(delong_rf_xgb$statistic)),
-  P_value = c(delong_lr_rf$p.value, delong_lr_xgb$p.value, delong_rf_xgb$p.value))
+        if (model_name == "XGBoost") {
+          fx <- fit_xgb_nested(outer_train, outer_test, predictors, seed, shared_inner_folds,
+                               compute_shap = compute_shap)
+          inner_pred <- fx$inner_pred
+          p_yes <- fx$test_prob
+          key <- tibble(feature_set = set_name, repeat_id = rep_id, fold = fold_id)
 
-# Round for reporting
-auc_comparison$AUC_1 <- round(auc_comparison$AUC_1, 3)
-auc_comparison$AUC_2 <- round(auc_comparison$AUC_2, 3)
-auc_comparison$DeLong_Z <- round(auc_comparison$DeLong_Z, 3)
-auc_comparison$P_value <- signif(auc_comparison$P_value, 3)
+          xgb_par[[length(xgb_par) + 1L]] <- bind_cols(key, fx$best_parameters)
+          if (compute_shap) {
+            shap_vals[[length(shap_vals) + 1L]] <- fx$shap_values %>%
+              mutate(feature_set = set_name, repeat_id = rep_id, fold = fold_id,
+                     row_id = assessment_idx[row_index])
+            shap_bias_l[[length(shap_bias_l) + 1L]] <- fx$shap_bias %>%
+              mutate(feature_set = set_name, repeat_id = rep_id, fold = fold_id,
+                     row_id = assessment_idx[row_index])
+            shap_diag[[length(shap_diag) + 1L]] <- bind_cols(
+              key, tibble(max_additivity_error = fx$shap_additivity_error))
+          }
+        } else {
+          fitted <- fit_one_model(model_name, outer_train, predictors, seed, inner_control,
+                                  rf_importance = rf_importance)
+          inner_pred <- fitted$pred
+          if (is.null(inner_pred) || !nrow(inner_pred) || !"Yes" %in% names(inner_pred)) {
+            stop("No inner out-of-fold probabilities available for threshold selection: ", model_name)
+          }
+          p_yes <- predict(fitted, newdata = outer_test, type = "prob")[, "Yes"]
+        }
 
-print(auc_comparison)
+        assert_inner_oof(inner_pred, nrow(outer_train), model_name)
+        threshold <- get_youden_threshold(inner_pred$obs, inner_pred$Yes)
+
+        preds[[length(preds) + 1L]] <- tibble(
+          feature_set = set_name, repeat_id = rep_id, fold = fold_id,
+          row_id = assessment_idx, model = model_name,
+          observed = as.character(outer_test$hesitancy),
+          probability_yes = as.numeric(p_yes),
+          threshold_inner_youden = threshold,
+          predicted = ifelse(p_yes >= threshold, "Yes", "No"))
+        thr[[length(thr) + 1L]] <- tibble(
+          feature_set = set_name, repeat_id = rep_id, fold = fold_id,
+          model = model_name, threshold_inner_youden = threshold)
+        if (!is.null(progress_file)) {
+          cat(sprintf("%s | %s | repeat %d fold %d | %s done\n", format(Sys.time(), "%H:%M:%S"),
+                      progress_tag, rep_id, fold_id, model_name),
+              file = progress_file, append = TRUE)
+        }
+      }
+    }
+  }
+
+  res <- list(
+    set_name = set_name, predictors = predictors, n = nrow(data),
+    predictions = bind_rows(preds), thresholds = bind_rows(thr),
+    shap_values = bind_rows(shap_vals), shap_bias = bind_rows(shap_bias_l),
+    shap_diagnostics = bind_rows(shap_diag), xgb_parameters = bind_rows(xgb_par)
+  )
+
+  # Every participant must have exactly one outer-fold prediction per model and repeat
+  cover <- res$predictions %>% count(model, repeat_id, row_id)
+  stopifnot(all(cover$n == 1L), nrow(cover) == length(model_names) * outer_repeats * nrow(data))
+
+  if (!write_outputs) return(res)
+
+  # ...and exactly one SHAP value per predictor and repeat
+  if (nrow(res$shap_values)) {
+    shap_check <- res$shap_values %>% count(repeat_id, row_id, predictor)
+    stopifnot(all(shap_check$n == 1L))
+  }
+
+  write_csv(res$predictions,      file.path(out_dir, "outer_oof_predictions.csv"))
+  write_csv(res$thresholds,       file.path(out_dir, "inner_selected_thresholds.csv"))
+  write_csv(res$xgb_parameters,   file.path(out_dir, "xgb_best_parameters_by_fold.csv"))
+  write_csv(res$shap_values,      file.path(out_dir, "xgb_shap_outer_oof_values.csv"))
+  write_csv(res$shap_diagnostics, file.path(out_dir, "xgb_shap_additivity_diagnostics.csv"))
+  saveRDS(res, cache_file)
+  res
+}
 ```
 
+## Metric, point-estimate and SHAP-summary helpers
 
+```{r metric-helpers}
+metric_names <- c("AUC", "accuracy", "sensitivity", "specificity", "precision",
+                  "F1", "Brier", "calibration_intercept", "calibration_slope")
+metric_labels <- c(AUC = "AUC-ROC", accuracy = "Accuracy", sensitivity = "Sensitivity",
+                   specificity = "Specificity", precision = "Precision (PPV)",
+                   F1 = "F1-score", Brier = "Brier score",
+                   calibration_intercept = "Calibration intercept",
+                   calibration_slope = "Calibration slope")
 
+# AUC from ranks (ties get average ranks); NA if a class is absent
+calculate_auc <- function(y, p) {
+  y <- as.character(y)
+  n_yes <- sum(y == "Yes"); n_no <- sum(y == "No")
+  if (n_yes == 0L || n_no == 0L) return(NA_real_)
+  ranks <- rank(p, ties.method = "average")
+  as.numeric((sum(ranks[y == "Yes"]) - n_yes * (n_yes + 1) / 2) / (n_yes * n_no))
+}
 
-### ROC curve comparison plot
-```{r}
-df_lr <- data.frame(
-  Specificity = roc_lr$specificities,
-  Sensitivity = roc_lr$sensitivities,
-  Model       = "Logistic Regression"
+# Calibration-in-the-large (intercept with logit offset) and calibration slope
+calculate_calibration <- function(y, p, epsilon = 1e-6) {
+  y  <- as.integer(as.character(y) == "Yes")
+  lp <- qlogis(pmin(pmax(as.numeric(p), epsilon), 1 - epsilon))
+  int_fit   <- tryCatch(suppressWarnings(glm(y ~ 1 + offset(lp), family = binomial())),
+                        error = function(e) NULL)
+  slope_fit <- tryCatch(suppressWarnings(glm(y ~ lp, family = binomial())),
+                        error = function(e) NULL)
+  intercept <- if (!is.null(int_fit) && is.finite(coef(int_fit)[1])) unname(coef(int_fit)[1]) else NA_real_
+  slope <- if (!is.null(slope_fit) && length(coef(slope_fit)) >= 2L &&
+               is.finite(coef(slope_fit)[2])) unname(coef(slope_fit)[2]) else NA_real_
+  c(calibration_intercept = intercept, calibration_slope = slope)
+}
+
+# All metrics for ONE set of out-of-fold predictions (one model, one repeat)
+calculate_repeat_metrics <- function(y, p, predicted, epsilon = 1e-6) {
+  y <- as.character(y); p <- as.numeric(p); predicted <- as.character(predicted)
+  y01 <- as.integer(y == "Yes"); pred_yes <- predicted == "Yes"
+  sens <- if (sum(y01 == 1L) > 0L) sum(pred_yes & y01 == 1L) / sum(y01 == 1L) else NA_real_
+  spec <- if (sum(y01 == 0L) > 0L) sum(!pred_yes & y01 == 0L) / sum(y01 == 0L) else NA_real_
+  prec <- if (sum(pred_yes) > 0L) sum(pred_yes & y01 == 1L) / sum(pred_yes) else NA_real_
+  f1 <- if (is.finite(prec) && is.finite(sens) && (prec + sens) > 0) 2 * prec * sens / (prec + sens) else NA_real_
+  cal <- calculate_calibration(y, p, epsilon)
+  c(AUC = calculate_auc(y, p), accuracy = mean(predicted == y),
+    sensitivity = sens, specificity = spec, precision = prec, F1 = f1,
+    Brier = mean((p - y01)^2),
+    calibration_intercept = unname(cal["calibration_intercept"]),
+    calibration_slope = unname(cal["calibration_slope"]))
+}
+
+# Point estimates from the saved out-of-fold predictions: each metric is computed
+# within each repeat, then averaged across repeats. Confidence intervals come from
+# the full-pipeline refit bootstrap below, NOT from resampling these predictions.
+point_estimates_cv <- function(pred, epsilon = 1e-6) {
+  pred <- as.data.frame(pred)
+  req <- c("feature_set", "repeat_id", "fold", "row_id", "model", "observed",
+           "probability_yes", "threshold_inner_youden", "predicted")
+  stopifnot(all(req %in% names(pred)), !anyNA(pred[, req]),
+            all(pred$observed %in% c("No", "Yes")), all(pred$predicted %in% c("No", "Yes")),
+            all(pred$probability_yes >= 0 & pred$probability_yes <= 1),
+            all((pred$probability_yes >= pred$threshold_inner_youden) == (pred$predicted == "Yes")))
+  rows <- list()
+  for (m in sort(unique(pred$model))) for (r in sort(unique(pred$repeat_id))) {
+    d <- pred[pred$model == m & pred$repeat_id == r, ]
+    stopifnot(!anyDuplicated(d$row_id))
+    mm <- calculate_repeat_metrics(d$observed, d$probability_yes, d$predicted, epsilon)
+    rows[[length(rows) + 1L]] <- data.frame(model = m, repeat_id = r,
+                                            metric = names(mm), estimate = as.numeric(mm))
+  }
+  point_by_repeat <- do.call(rbind, rows)
+  summ <- aggregate(estimate ~ model + metric, data = point_by_repeat, FUN = mean, na.rm = TRUE)
+  names(summ)[3] <- "mean_across_repeats"
+  list(summary = summ, point_by_repeat = point_by_repeat)
+}
+
+# Wide display table: "estimate (lower - upper)" per model
+format_metric_table <- function(summary, metrics = metric_names, digits = 3) {
+  fmt <- paste0("%.", digits, "f (%.", digits, "f - %.", digits, "f)")
+  summary %>%
+    filter(metric %in% metrics) %>%
+    mutate(cell = sprintf(fmt, mean_across_repeats, lower, upper),
+           Metric = factor(metric_labels[metric], levels = metric_labels[metrics])) %>%
+    dplyr::select(Metric, model, cell) %>%
+    pivot_wider(names_from = model, values_from = cell) %>%
+    arrange(Metric) %>%
+    mutate(Metric = as.character(Metric)) %>%
+    dplyr::select(Metric, any_of(model_names))
+}
+
+# Mean |SHAP| per predictor, computed within each repeat and then averaged
+# (SD = variation across the repeated outer-CV partitions)
+summarise_shap <- function(shap_results, n_repeats) {
+  by_repeat <- shap_results %>%
+    group_by(repeat_id, predictor) %>%
+    summarise(repeat_mean_abs = mean(abs(shap_value)),
+              repeat_mean_signed = mean(shap_value), .groups = "drop")
+  out <- by_repeat %>%
+    group_by(predictor) %>%
+    summarise(mean_absolute_shap = mean(repeat_mean_abs),
+              sd_absolute_shap   = sd(repeat_mean_abs),
+              mean_shap          = mean(repeat_mean_signed),
+              n_repeats          = n(), .groups = "drop") %>%
+    mutate(overall_rank = rank(-mean_absolute_shap, ties.method = "min"),
+           predictor_label = label_predictor(predictor)) %>%
+    arrange(overall_rank)
+  stopifnot(all(out$n_repeats == n_repeats))
+  out
+}
+```
+
+## Full-pipeline (refit) bootstrap for confidence intervals
+
+**Why.** Resampling the saved out-of-fold predictions (the earlier approach) treats
+the fitted models as fixed. It captures test-sample variability but not the
+variability from re-estimating the models, re-tuning the hyper-parameters and
+re-choosing the threshold on a different sample, so it understates uncertainty.
+
+**What this does.** For each replicate the *entire* pipeline is repeated on a new
+sample:
+
+1. Resample participants with replacement, stratified by outcome.
+2. Run the complete nested cross-validation on the resample: outer folds, shared
+   inner folds, tuning of random forest and XGBoost, and Youden thresholds, for all
+   three models, so models are paired within a replicate.
+3. Compute every metric from that replicate's out-of-fold predictions.
+
+All copies of a duplicated participant are kept in the same fold (outer and inner),
+so a participant is never in both a training and a test fold.
+
+**Interval.** A bootstrap resample contains only about 63% unique participants, so
+models are trained on less information than in the real analysis and the bootstrap
+distribution is shifted (usually downwards for AUC). The reported 95% interval is
+therefore the percentile interval **shifted by the estimated bias**
+(`mean(bootstrap) - original estimate`), so it is centred on the real nested-CV
+estimate while keeping the bootstrap width and skew. The bootstrap SE, bias and the
+unshifted percentile limits are saved alongside. A large bias relative to the SE
+should be reported as a limitation.
+
+Each replicate is saved to disk as soon as it finishes, so an interrupted run
+resumes where it stopped. Replicates run in parallel in separate worker processes
+(all operating systems). Progress is printed after each batch with an estimated time
+remaining, and a live log (`progress.log`, inside each analysis's `refit_bootstrap`
+folder) records every fold and model as it completes, so a stalled run is easy to spot.
+Inside bootstrap replicates the random forest skips permutation-importance
+calculation (never used downstream), which makes it noticeably faster without
+changing any prediction logic.
+
+```{r refit-bootstrap-functions}
+one_refit_replicate <- function(b, set_name, set_index, predictors, data, seed,
+                                outer_k, inner_k, boot_outer_repeats, model_names,
+                                progress_file = NULL) {
+  idx_yes <- which(data$hesitancy == "Yes")
+  idx_no  <- which(data$hesitancy == "No")
+  last_error <- NA_character_
+
+  # A resample can occasionally leave a rare category absent from a training fold;
+  # the pipeline then stops by design. Retry with a new resample (max 3 attempts).
+  for (attempt in 1:3) {
+    set.seed(seed + b * 10L + attempt)
+    boot_idx <- c(idx_yes[sample.int(length(idx_yes), replace = TRUE)],
+                  idx_no[sample.int(length(idx_no),  replace = TRUE)])
+    dat_b <- data[boot_idx, , drop = FALSE]
+
+    res <- tryCatch(
+      run_nested_cv(set_name = set_name, set_index = set_index, predictors = predictors,
+                    data = dat_b, out_dir = NULL, outer_k = outer_k,
+                    outer_repeats = boot_outer_repeats, inner_k = inner_k,
+                    model_names = model_names, force = TRUE, group_id = boot_idx,
+                    compute_shap = FALSE, write_outputs = FALSE,
+                    seed_offset = as.integer(b * 100000L + attempt * 10000L),
+                    verbose = FALSE,
+                    rf_importance = FALSE,   # permutation importance is never used here
+                    progress_file = progress_file,
+                    progress_tag = sprintf("replicate %d (attempt %d)", b, attempt)),
+      error = function(e) e)
+
+    if (inherits(res, "error")) { last_error <- conditionMessage(res); next }
+
+    vals <- list()
+    for (m in model_names) for (r in seq_len(boot_outer_repeats)) {
+      d <- res$predictions[res$predictions$model == m & res$predictions$repeat_id == r, ]
+      mm <- calculate_repeat_metrics(d$observed, d$probability_yes, d$predicted)
+      vals[[length(vals) + 1L]] <- data.frame(model = m, repeat_id = r,
+                                              metric = names(mm), value = as.numeric(mm))
+    }
+    vals <- do.call(rbind, vals)
+    values <- aggregate(value ~ model + metric, data = vals, FUN = mean, na.rm = TRUE)
+    return(list(b = b, ok = TRUE, attempts = attempt, values = values))
+  }
+  list(b = b, ok = FALSE, attempts = 3L, error = last_error, values = NULL)
+}
+
+refit_bootstrap_ci <- function(point_summary, set_name, set_index, predictors, data,
+                               rep_dir, B, seed, n_cores, outer_k, inner_k,
+                               boot_outer_repeats, model_names, conf = 0.95,
+                               force = FALSE,
+                               worker_pkgs = c("dplyr", "tibble", "tidyr", "caret", "pROC",
+                                               "randomForest", "xgboost")) {
+  force(worker_pkgs)
+  dir.create(rep_dir, recursive = TRUE, showWarnings = FALSE)
+  rep_file     <- function(b) file.path(rep_dir, sprintf("replicate_%04d.rds", b))
+  sig_file     <- file.path(rep_dir, "signature.rds")
+  progress_log <- file.path(rep_dir, "progress.log")
+  sig <- list(set_name = set_name, predictors = predictors, n = nrow(data), seed = seed,
+              outer_k = outer_k, inner_k = inner_k, boot_outer_repeats = boot_outer_repeats)
+  if (force || (file.exists(sig_file) && !identical(readRDS(sig_file), sig))) {
+    unlink(list.files(rep_dir, pattern = "^replicate_.*\\.rds$", full.names = TRUE))
+  }
+  saveRDS(sig, sig_file)
+
+  todo <- Filter(function(b) !file.exists(rep_file(b)), seq_len(B))
+  cat(set_name, ": ", B - length(todo), " of ", B, " bootstrap replicates already on disk; ",
+      length(todo), " to run.\n", sep = "")
+
+  if (length(todo)) {
+    n_workers <- max(1L, min(as.integer(n_cores), length(todo)))
+    cat("Running on", n_workers, "worker process(es). Live progress: tail -f ", progress_log, "\n")
+
+    # The worker function gets its own small, explicit environment. This matters: R
+    # arguments are evaluated lazily, so a closure that still points at this function's
+    # frame would ship unevaluated promises to the workers, which cannot see the main
+    # session's objects.
+    runner <- function(b) {
+      rep_path <- file.path(rep_dir, sprintf("replicate_%04d.rds", b))
+      t0 <- Sys.time()
+      cat(sprintf("%s | replicate %d started\n", format(t0, "%H:%M:%S"), b),
+          file = progress_log, append = TRUE)
+      out <- one_refit_replicate(b, set_name, set_index, predictors, data, seed,
+                                 outer_k, inner_k, boot_outer_repeats, model_names,
+                                 progress_file = progress_log)
+      saveRDS(out, rep_path)
+      cat(sprintf("%s | replicate %d FINISHED in %.1f min (ok = %s)\n",
+                  format(Sys.time(), "%H:%M:%S"), b,
+                  as.numeric(difftime(Sys.time(), t0, units = "mins")), out$ok),
+          file = progress_log, append = TRUE)
+      invisible(TRUE)
+    }
+    environment(runner) <- list2env(
+      list(rep_dir = rep_dir, progress_log = progress_log, set_name = set_name,
+           set_index = set_index, predictors = predictors, data = data, seed = seed,
+           outer_k = outer_k, inner_k = inner_k, boot_outer_repeats = boot_outer_repeats,
+           model_names = model_names),
+      parent = globalenv())
+
+    cl <- NULL
+    if (n_workers > 1L) {
+      # Separate worker processes (PSOCK), NOT forked ones: forking after XGBoost/OpenMP
+      # has run in the main session can deadlock, and it is unavailable on Windows.
+      cl <- parallel::makeCluster(n_workers, type = "PSOCK")
+      on.exit(parallel::stopCluster(cl), add = TRUE)
+      parallel::clusterEvalQ(cl, {
+        Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1",
+                   MKL_NUM_THREADS = "1", VECLIB_MAXIMUM_THREADS = "1")
+        NULL
+      })
+      parallel::clusterExport(cl, c("worker_pkgs"), envir = environment())
+      parallel::clusterEvalQ(cl, {
+        for (p in worker_pkgs) suppressPackageStartupMessages(library(p, character.only = TRUE))
+        NULL
+      })
+      global_fns <- Filter(function(nm) is.function(get(nm, envir = globalenv())),
+                           ls(envir = globalenv()))
+      global_obj <- intersect(c("var_labels", "metric_names", "metric_labels", "model_names"),
+                              ls(envir = globalenv()))
+      parallel::clusterExport(cl, c(global_fns, global_obj), envir = globalenv())
+    }
+
+    # Run in batches (one replicate per worker) so progress and an ETA can be reported.
+    t_start <- Sys.time(); n_done <- 0L
+    for (bt in split(todo, ceiling(seq_along(todo) / n_workers))) {
+      if (is.null(cl)) lapply(bt, runner) else parallel::parLapplyLB(cl, bt, runner)
+      n_done <- n_done + length(bt)
+      elapsed <- as.numeric(difftime(Sys.time(), t_start, units = "mins"))
+      msg <- sprintf("%s: %d/%d new replicates done | elapsed %.1f min | estimated remaining %.1f min\n",
+                     set_name, n_done, length(todo), elapsed,
+                     elapsed / n_done * (length(todo) - n_done))
+      cat(msg); cat(msg, file = progress_log, append = TRUE)
+    }
+  }
+
+  reps <- lapply(seq_len(B), function(b) if (file.exists(rep_file(b))) readRDS(rep_file(b)) else NULL)
+  n_missing <- sum(vapply(reps, is.null, logical(1)))
+  ok <- Filter(function(r) !is.null(r) && isTRUE(r$ok), reps)
+  cat("Successful replicates:", length(ok), "of", B,
+      "| missing files:", n_missing, "| failed after 3 attempts:",
+      sum(vapply(reps, function(r) !is.null(r) && !isTRUE(r$ok), logical(1))), "\n")
+  if (length(ok) < 0.9 * B) {
+    warning("Fewer than 90% of bootstrap replicates succeeded (", length(ok), "/", B,
+            "); intervals set to NA. Re-run the chunk to resume missing replicates.")
+  }
+
+  draws_long <- dplyr::bind_rows(lapply(ok, function(r) dplyr::mutate(r$values, replicate = r$b)))
+  alpha <- 1 - conf
+  stat <- draws_long %>%
+    group_by(model, metric) %>%
+    summarise(boot_mean = mean(value, na.rm = TRUE),
+              boot_se   = sd(value, na.rm = TRUE),
+              pct_lower = unname(quantile(value, alpha / 2, na.rm = TRUE)),
+              pct_upper = unname(quantile(value, 1 - alpha / 2, na.rm = TRUE)),
+              successful_replicates = sum(is.finite(value)), .groups = "drop")
+
+  bounded <- c("AUC", "accuracy", "sensitivity", "specificity", "precision", "F1", "Brier")
+  summ <- point_summary %>%
+    left_join(stat, by = c("model", "metric")) %>%
+    mutate(bias  = boot_mean - mean_across_repeats,
+           lower = pct_lower - bias,
+           upper = pct_upper - bias,
+           lower = ifelse(metric %in% bounded, pmax(lower, 0), lower),
+           upper = ifelse(metric %in% bounded, pmin(upper, 1), upper))
+  if (length(ok) < 0.9 * B) summ <- summ %>% mutate(lower = NA_real_, upper = NA_real_)
+
+  auc_draws <- draws_long %>%
+    filter(metric == "AUC") %>%
+    dplyr::select(replicate, model, value) %>%
+    pivot_wider(names_from = model, values_from = value) %>%
+    arrange(replicate)
+  auc_draws <- as.matrix(auc_draws[, model_names])
+
+  list(summary = as.data.frame(summ), draws_long = draws_long, auc_draws = auc_draws,
+       B_requested = B, B_successful = length(ok), seed = seed,
+       boot_outer_repeats = boot_outer_repeats)
+}
+```
+
+## Calibration and ROC helpers (used by the main analysis)
+
+```{r plot-helpers}
+# Reliability bins computed WITHIN each repeat, then averaged across repeats
+# (bin-wise). Error bars are the repeat-averaged Wilson 95% limits; they are
+# indicative only, because the repeats re-use the same participants.
+calibration_curve_cv <- function(pred_df, bins = 10, by = "model") {
+  binned <- pred_df %>%
+    mutate(actual = as.integer(observed == "Yes")) %>%
+    group_by(across(all_of(c(by, "repeat_id")))) %>%
+    mutate(bin = dplyr::ntile(probability_yes, bins)) %>%
+    group_by(across(all_of(c(by, "repeat_id", "bin")))) %>%
+    summarise(mean_predicted = mean(probability_yes), n_events = sum(actual),
+              n = dplyr::n(), .groups = "drop")
+  ci <- binom::binom.confint(binned$n_events, binned$n, methods = "wilson")
+  binned$observed_prop <- ci$mean
+  binned$lower <- ci$lower
+  binned$upper <- ci$upper
+  binned %>%
+    group_by(across(all_of(c(by, "bin")))) %>%
+    summarise(across(c(mean_predicted, observed_prop, lower, upper, n), mean),
+              .groups = "drop")
+}
+
+# Vertically averaged ROC curve: sensitivity interpolated on a common
+# specificity grid within each repeat, then averaged across repeats.
+spec_grid <- seq(0, 1, length.out = 201)
+roc_vertical_average <- function(pred_df) {
+  pred_df %>%
+    group_by(model, repeat_id) %>%
+    group_modify(function(.x, .y) {
+      r <- pROC::roc(.x$observed, .x$probability_yes, levels = c("No", "Yes"),
+                     direction = "<", quiet = TRUE)
+      o <- order(r$specificities, r$sensitivities)
+      data.frame(specificity = spec_grid,
+                 sensitivity = approx(r$specificities[o], r$sensitivities[o],
+                                      xout = spec_grid, ties = max, rule = 2)$y)
+    }) %>%
+    group_by(model, specificity) %>%
+    summarise(sensitivity = mean(sensitivity), .groups = "drop")
+}
+
+model_colours <- c("Logistic regression" = "#E69F00",
+                   "Random forest"       = "#56B4E9",
+                   "XGBoost"             = "#009E73")
+```
+
+# PART 3. MAIN ANALYSIS: ALL 26 PREDICTORS, THREE MODELS
+
+Logistic regression, random forest and XGBoost all use the same 26 predictors
+(`full_predictors`). No variable selection is performed inside or outside the
+resampling loop (the earlier grouped-LASSO pre-selection step is no longer used).
+
+## Run repeated nested cross-validation
+
+```{r main-run}
+main_cv <- run_nested_cv(
+  set_name = "full_26", set_index = 1L, predictors = full_predictors, data = data,
+  out_dir = main_dir, outer_k = outer_k, outer_repeats = outer_repeats,
+  inner_k = inner_k, model_names = model_names, force = force_rerun
 )
-df_rf <- data.frame(
-  Specificity = roc_rf$specificities,
-  Sensitivity = roc_rf$sensitivities,
-  Model       = "Random Forest"
-)
-df_xgb <- data.frame(
-  Specificity = roc_xgb$specificities,
-  Sensitivity = roc_xgb$sensitivities,
-  Model       = "XGBoost"
+pred_main <- main_cv$predictions
+```
+
+### Inner-selected Youden thresholds and XGBoost settings
+```{r main-thresholds}
+main_cv$thresholds %>%
+  group_by(model) %>%
+  summarise(mean_threshold = round(mean(threshold_inner_youden), 3),
+            sd_threshold   = round(sd(threshold_inner_youden), 3),
+            min_threshold  = round(min(threshold_inner_youden), 3),
+            max_threshold  = round(max(threshold_inner_youden), 3),
+            .groups = "drop")
+
+main_cv$xgb_parameters %>%
+  count(nrounds, max_depth, name = "times_selected_across_outer_folds")
+
+cat("Max SHAP additivity error across all outer folds:",
+    signif(max(main_cv$shap_diagnostics$max_additivity_error), 3), "\n")
+```
+
+## Point estimates and full-pipeline bootstrap confidence intervals
+
+Point estimates are the mean over the three outer-CV repeats. Confidence intervals
+come from the refit bootstrap described in Part 2: every replicate repeats the whole
+nested cross-validation (all three models, tuning, thresholds) on a stratified
+resample of participants. This is the slowest step of the document.
+
+```{r main-bootstrap}
+pt_main <- point_estimates_cv(pred_main)
+
+boot_main <- refit_bootstrap_ci(
+  point_summary = pt_main$summary, set_name = "full_26", set_index = 1L,
+  predictors = full_predictors, data = data,
+  rep_dir = file.path(main_dir, "refit_bootstrap"), B = boot_B, seed = boot_seed,
+  n_cores = boot_cores, outer_k = outer_k, inner_k = inner_k,
+  boot_outer_repeats = boot_outer_repeats, model_names = model_names, force = force_rerun
 )
 
-plot_data <- dplyr::bind_rows(df_lr, df_rf, df_xgb)
+write.csv(boot_main$summary, file.path(main_dir, "all_metrics_refit_bootstrap_95CIs.csv"),
+          row.names = FALSE)
+write.csv(pt_main$point_by_repeat, file.path(main_dir, "point_estimates_by_repeat.csv"),
+          row.names = FALSE)
+```
 
-ggplot(plot_data, aes(x = Specificity, y = Sensitivity, color = Model)) +
+Bootstrap bias and SE for every metric. A |bias| that is large relative to the SE
+means the shift applied to that interval is substantial and the interval should be
+interpreted cautiously (calibration slope and intercept are the most sensitive).
+
+```{r main-bootstrap-diagnostics, results="asis"}
+boot_main$summary %>%
+  transmute(Model = model,
+            Metric = factor(metric_labels[metric], levels = metric_labels),
+            `Original estimate` = round(mean_across_repeats, 3),
+            `Bootstrap mean` = round(boot_mean, 3), Bias = round(bias, 3),
+            SE = round(boot_se, 3), `Bias / SE` = round(bias / boot_se, 2),
+            Replicates = successful_replicates) %>%
+  arrange(Metric, Model) %>%
+  mutate(Metric = as.character(Metric)) %>%
+  show_table()
+```
+
+## MODEL PERFORMANCE (repeated nested CV, mean across 3 repeats, 95% refit-bootstrap CI)
+
+```{r main-performance, results="asis"}
+perf_main <- format_metric_table(
+  boot_main$summary,
+  metrics = c("AUC", "accuracy", "sensitivity", "specificity", "precision", "F1"))
+write.csv(perf_main, file.path(main_dir, "performance_table_full26.csv"), row.names = FALSE)
+show_table(perf_main)
+```
+
+Each cell is the mean over the three outer-CV repeats with a 95% interval from the
+full-pipeline bootstrap (percentile limits shifted by the estimated bias). Classification
+metrics use each outer fold's own inner-CV Youden threshold. These are
+internal-validation results, not external validation.
+
+### Pairwise differences in AUC
+The DeLong test assumes a single set of independent test-set predictions and is not
+appropriate for repeated cross-validation. All three models are fitted on the same
+resample within each bootstrap replicate, so paired differences in AUC are taken
+directly from the replicates (same bias shift as above).
+
+```{r main-auc-differences, results="asis"}
+auc_pairs <- list(c("Logistic regression", "Random forest"),
+              c("Logistic regression", "XGBoost"),
+              c("Random forest", "XGBoost"))
+
+auc_point <- boot_main$summary %>% filter(metric == "AUC") %>%
+  dplyr::select(model, mean_across_repeats) %>% tibble::deframe()
+
+auc_diff_main <- bind_rows(lapply(auc_pairs, function(p) {
+  d    <- boot_main$auc_draws[, p[1]] - boot_main$auc_draws[, p[2]]
+  est  <- auc_point[[p[1]]] - auc_point[[p[2]]]
+  bias <- mean(d, na.rm = TRUE) - est
+  q    <- quantile(d, c(0.025, 0.975), names = FALSE, na.rm = TRUE) - bias
+  tibble(Comparison = paste(p[1], "minus", p[2]),
+         AUC_difference = round(est, 3), SE = round(sd(d, na.rm = TRUE), 3),
+         Lower_95 = round(q[1], 3), Upper_95 = round(q[2], 3),
+         CI_excludes_zero = q[1] > 0 | q[2] < 0)
+}))
+write.csv(auc_diff_main, file.path(main_dir, "auc_pairwise_differences_bootstrap.csv"),
+          row.names = FALSE)
+show_table(auc_diff_main)
+```
+
+## ROC CURVES
+
+```{r main-roc, fig.width=8, fig.height=7}
+auc_labels <- boot_main$summary %>%
+  filter(metric == "AUC") %>%
+  mutate(label = sprintf("%s (AUC = %.3f, 95%% CI %.3f-%.3f)",
+                         model, mean_across_repeats, lower, upper)) %>%
+  dplyr::select(model, label) %>% tibble::deframe()
+
+roc_main <- roc_vertical_average(pred_main) %>%
+  mutate(Model = factor(auc_labels[model], levels = auc_labels[model_names]))
+
+p_roc_main <- ggplot(roc_main, aes(x = specificity, y = sensitivity, color = Model)) +
   geom_path(linewidth = 1.1) +
   geom_abline(intercept = 1, slope = -1, linetype = "dashed", color = "grey50") +
   scale_x_reverse(limits = c(1, 0), breaks = seq(0, 1, by = 0.2)) +
   scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.2)) +
-  scale_color_manual(values = c("#E69F00", "#56B4E9", "#009E73")) +
-  labs(
-    title    = "ROC Curves for Vaccine Hesitancy Classification Models",
-    x        = "Specificity (True Negative Rate)",
-    y        = "Sensitivity (True Positive Rate)",
-    color    = "Model Selection"
-  ) +
+  scale_color_manual(values = setNames(unname(model_colours[model_names]),
+                                       auc_labels[model_names])) +
+  labs(title    = "ROC Curves for Vaccine Hesitancy Classification Models",
+       subtitle = "Repeated nested cross-validation; curves averaged over 3 repeats",
+       x = "Specificity (True Negative Rate)", y = "Sensitivity (True Positive Rate)",
+       color = NULL) +
   theme_minimal(base_size = 13) +
-  theme(
-    plot.title         = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
-    plot.subtitle      = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
-    legend.position         = "inside",
-    legend.position.inside  = c(0.70, 0.20),
-    legend.background  = element_rect(fill = "white", color = "grey80", linewidth = 0.5),
-    legend.text        = element_text(size = 10),
-    panel.grid.major   = element_line(color = "grey92"),
-    panel.grid.minor   = element_blank(),
-    axis.line          = element_line(color = "black")
-  )
+  theme(plot.title    = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
+        plot.subtitle = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
+        legend.position = "bottom", legend.direction = "vertical",
+        legend.text = element_text(size = 10),
+        panel.grid.major = element_line(color = "grey92"),
+        panel.grid.minor = element_blank(), axis.line = element_line(color = "black"))
+p_roc_main
+ggsave(file.path(main_dir, "roc_curves_full26.png"), p_roc_main, width = 8, height = 7, dpi = 300)
 ```
-
 
 ## CALIBRATION ASSESSMENT
 
-### Helper functions
-```{r}
-brier_score <- function(probs, actual_binary) {
-  mean((probs - actual_binary)^2)
-}
-calibration_data <- function(probs, actual_binary, bins = 10) {
-  df <- data.frame(prob = probs, actual = actual_binary)
-  df$bin <- dplyr::ntile(df$prob, bins)
+### Brier score and calibration slope / intercept (95% bootstrap CI)
+```{r main-calibration-table, results="asis"}
+prev <- mean(data$hesitancy == "Yes")
+cat("Naive (base-rate-only) Brier score reference:", round(prev * (1 - prev), 4), "\n\n")
 
-  agg <- df %>%
-    dplyr::group_by(bin) %>%
-    dplyr::summarise(
-      mean_predicted = mean(prob),
-      n_events       = sum(actual),
-      n              = dplyr::n(),
-      .groups = "drop"
-    )
-
-  ci <- binom::binom.confint(agg$n_events, agg$n, method = "wilson")
-  agg$observed_prop <- ci$mean
-  agg$lower <- ci$lower
-  agg$upper <- ci$upper
-  agg
-}
-```
-
-### Brier scores (test set)
-```{r}
-brier_table <- data.frame(
-  Model       = c("Logistic Regression", "Random Forest", "XGBoost"),
-  Brier_Score = c(
-    brier_score(test_prob, y_test_num),
-    brier_score(rf_prob,   y_test_num),
-    brier_score(xgb_prob,  y_test_num)
-  )
-)
-brier_table$Brier_Score <- round(brier_table$Brier_Score, 4)
-
-naive_brier <- round(mean(y_test_num) * (1 - mean(y_test_num)), 4)
-cat("Naive (base-rate-only) Brier score reference:", naive_brier, "\n\n")
-
-print(brier_table)
-```
-
-### Calibration slope and intercept (95% CI)
-
-```{r}
-calibration_slope_intercept <- function(probs, actual_binary, model_name) {
-  eps     <- 1e-6
-  p       <- pmin(pmax(probs, eps), 1 - eps)   # guard against logit(0) / logit(1)
-  logit_p <- log(p / (1 - p))
-
-  slope_fit <- glm(actual_binary ~ logit_p, family = binomial)
-  slope_est <- coef(slope_fit)["logit_p"]
-  slope_ci  <- confint.default(slope_fit)["logit_p", ]
-
-  intercept_fit <- glm(actual_binary ~ offset(logit_p), family = binomial)
-  intercept_est <- coef(intercept_fit)["(Intercept)"]
-  intercept_ci  <- confint.default(intercept_fit)["(Intercept)", ]
-
-  data.frame(
-    Model                  = model_name,
-    Calibration_Intercept  = sprintf("%.3f (%.3f - %.3f)", intercept_est, intercept_ci[1], intercept_ci[2]),
-    Calibration_Slope      = sprintf("%.3f (%.3f - %.3f)", slope_est, slope_ci[1], slope_ci[2])
-  )
-}
-
-cal_stats_lr  <- calibration_slope_intercept(test_prob, y_test_num, "Logistic Regression")
-cal_stats_rf  <- calibration_slope_intercept(rf_prob,   y_test_num, "Random Forest")
-cal_stats_xgb <- calibration_slope_intercept(xgb_prob,  y_test_num, "XGBoost")
-
-calibration_summary <- dplyr::bind_rows(cal_stats_lr, cal_stats_rf, cal_stats_xgb)
-print(calibration_summary, row.names = FALSE)
-# write.csv(calibration_summary, "calibration_slope_intercept.csv", row.names = FALSE)
+cal_main <- format_metric_table(
+  boot_main$summary,
+  metrics = c("Brier", "calibration_intercept", "calibration_slope"))
+write.csv(cal_main, file.path(main_dir, "calibration_table_full26.csv"), row.names = FALSE)
+show_table(cal_main)
 ```
 
 ### Reliability diagram (all three models)
-```{r}
-cal_lr  <- calibration_data(test_prob, y_test_num) %>% dplyr::mutate(Model = "Logistic Regression")
-cal_rf  <- calibration_data(rf_prob,   y_test_num) %>% dplyr::mutate(Model = "Random Forest")
-cal_xgb <- calibration_data(xgb_prob,  y_test_num) %>% dplyr::mutate(Model = "XGBoost")
+```{r main-reliability, fig.width=8, fig.height=6.5}
+cal_all <- calibration_curve_cv(pred_main, bins = 10, by = "model") %>%
+  mutate(Model = factor(model, levels = model_names))
 
-cal_all <- dplyr::bind_rows(cal_lr, cal_rf, cal_xgb)
-
-ggplot(cal_all, aes(x = mean_predicted, y = observed_prop, color = Model)) +
+p_cal_main <- ggplot(cal_all, aes(x = mean_predicted, y = observed_prop, color = Model)) +
   geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey50") +
   geom_line(linewidth = 0.8) +
   geom_point(size = 2.2) +
   geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.015, alpha = 0.5) +
   scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.2)) +
   scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.2)) +
-  scale_color_manual(values = c("#E69F00", "#56B4E9", "#009E73")) +
-  labs(
-    title    = "Calibration (Reliability) Plot",
-    x        = "Mean Predicted Probability",
-    y        = "Observed Proportion (Hesitant)",
-    color    = "Model"
-  ) +
+  scale_color_manual(values = model_colours) +
+  labs(title    = "Calibration (Reliability) Plot",
+       subtitle = "Out-of-fold predictions, deciles within each repeat, averaged over 3 repeats",
+       x = "Mean Predicted Probability", y = "Observed Proportion (Hesitant)", color = "Model") +
   theme_minimal(base_size = 13) +
-  theme(
-    plot.title         = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
-    plot.subtitle      = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
-    legend.position    = "inside",
-    legend.position.inside = c(0.15, 0.85),
-    legend.background  = element_rect(fill = "white", color = "grey80", linewidth = 0.5),
-    panel.grid.minor   = element_blank(),
-    axis.line          = element_line(color = "black")
-  )
+  theme(plot.title    = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
+        plot.subtitle = element_text(size = 10, color = "grey30", margin = ggplot2::margin(b = 12)),
+        legend.position = "inside", legend.position.inside = c(0.15, 0.85),
+        legend.background = element_rect(fill = "white", color = "grey80", linewidth = 0.5),
+        panel.grid.minor = element_blank(), axis.line = element_line(color = "black"))
+p_cal_main
+ggsave(file.path(main_dir, "calibration_reliability_full26.png"), p_cal_main,
+       width = 8, height = 6.5, dpi = 300)
 ```
 
 ### Per-model calibration facets (with bin sample sizes)
-```{r}
-ggplot(cal_all, aes(x = mean_predicted, y = observed_prop)) +
+```{r main-calibration-facets, fig.width=10, fig.height=4.5}
+p_cal_facets <- ggplot(cal_all, aes(x = mean_predicted, y = observed_prop)) +
   geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey50") +
   geom_line(color = "#2c3e50", linewidth = 0.7) +
   geom_point(aes(size = n), color = "#2c3e50", alpha = 0.8) +
@@ -1166,202 +1452,645 @@ ggplot(cal_all, aes(x = mean_predicted, y = observed_prop)) +
   facet_wrap(~ Model) +
   scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.25)) +
   scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.25)) +
-  labs(
-    title = "Calibration by Model (bubble size = observations per bin)",
-    x     = "Mean Predicted Probability",
-    y     = "Observed Proportion (Hesitant)",
-    size  = "n per bin"
-  ) +
+  labs(title = "Calibration by Model (bubble size = mean observations per bin)",
+       x = "Mean Predicted Probability", y = "Observed Proportion (Hesitant)", size = "n per bin") +
   theme_minimal(base_size = 12) +
-  theme(
-    plot.title       = element_text(face = "bold", size = 14),
-    strip.text       = element_text(face = "bold"),
-    panel.grid.minor = element_blank()
-  )
+  theme(plot.title = element_text(face = "bold", size = 14),
+        strip.text = element_text(face = "bold"), panel.grid.minor = element_blank())
+p_cal_facets
+ggsave(file.path(main_dir, "calibration_facets_full26.png"), p_cal_facets,
+       width = 10, height = 4.5, dpi = 300)
 ```
 
-## SUBGROUP FAIRNESS / PERFORMANCE — LOGISTIC REGRESSION
+## DECISION CURVE ANALYSIS
 
-```{r}
-subgroup_performance <- function(probs, actual_binary, group,
-                                  model_name = "Logistic Regression",
-                                  min_n = 20) {
+Decision curve analysis asks whether using a model to decide *who receives an
+intervention* (for example targeted vaccine counselling for parents predicted to be
+hesitant) does more good than harm, compared with the two default strategies of
+intervening for everyone ("treat all") or no one ("treat none").
 
-  eps <- 1e-6
-  group <- droplevels(factor(group))
+The **threshold probability** $p_t$ is the predicted risk at which a decision
+maker is indifferent between intervening and not. It encodes how the harm of an
+unnecessary intervention is weighed against the benefit of reaching a hesitant parent:
+the harm:benefit odds equal $p_t$ / (1 - $p_t$). A low threshold (0.10 = 1:9)
+suits cheap, low-burden outreach; 0.50 weighs the two equally; a high threshold
+(0.70 = about 2.3:1) suits costly or resource-limited interventions. The range used
+here is set by `dca_range` in the configuration chunk (default 0.10 to 0.70). It is an
+assumption and should be justified (or changed) for the programme being considered.
 
-  out <- lapply(levels(group), function(g) {
+**Net benefit** = TP/n - FP/n x $p_t$/(1 - $p_t$), where TP and FP are the
+true and false positives when everyone with predicted probability >= $p_t$ is
+flagged. A model is useful at a threshold only if its net benefit exceeds both
+"treat all" and "treat none" (zero). Net benefit is computed from the out-of-fold
+probabilities within each repeat and then averaged across repeats. It uses the raw
+predicted probabilities, so it also reflects each model's calibration. No interval is
+drawn: the refit bootstrap above stores summary metrics, not predictions.
 
-    idx      <- which(group == g)
-    n_g      <- length(idx)
-    p_g      <- probs[idx]
-    y_g      <- actual_binary[idx]
-    n_events <- sum(y_g)
+```{r main-dca-functions}
+net_benefit_curve <- function(pred_df, thresholds) {
+  pred_df %>%
+    group_by(model, repeat_id) %>%
+    group_modify(function(.x, .y) {
+      y <- .x$observed == "Yes"; n <- length(y)
+      tibble(threshold = thresholds,
+             net_benefit = vapply(thresholds, function(t) {
+               flag <- .x$probability_yes >= t
+               sum(flag & y) / n - sum(flag & !y) / n * t / (1 - t)
+             }, numeric(1)))
+    }) %>%
+    group_by(model, threshold) %>%
+    summarise(net_benefit = mean(net_benefit), .groups = "drop")
+}
+```
 
-    row <- data.frame(
-      Model         = model_name,
-      Subgroup      = g,
-      N             = n_g,
-      N_events      = n_events,
-      Event_rate    = round(n_events / n_g, 3),
-      AUC           = NA_character_,
-      Cal_Intercept = NA_character_,
-      Cal_Slope     = NA_character_,
-      Brier         = NA_real_,
-      Flag          = "",
-      stringsAsFactors = FALSE
-    )
+```{r main-dca, fig.width=9, fig.height=6.5}
+stopifnot(length(dca_range) == 2L, dca_range[1] > 0, dca_range[2] < 1, dca_range[1] < dca_range[2])
+dca_thresholds <- seq(dca_range[1], dca_range[2], by = 0.01)
+prev_all <- mean(data$hesitancy == "Yes")
 
+dca_models <- net_benefit_curve(pred_main, dca_thresholds)
+
+dca_ref <- tibble(
+  threshold = dca_thresholds,
+  `Treat all`  = prev_all - (1 - prev_all) * dca_thresholds / (1 - dca_thresholds),
+  `Treat none` = 0)
+
+dca_long <- bind_rows(
+  dca_models %>% mutate(Strategy = model) %>% dplyr::select(threshold, net_benefit, Strategy),
+  dca_ref %>% pivot_longer(-threshold, names_to = "Strategy", values_to = "net_benefit")
+) %>%
+  mutate(Strategy = factor(Strategy, levels = c(model_names, "Treat all", "Treat none")))
+
+write.csv(dca_long, file.path(main_dir, "decision_curve_net_benefit.csv"), row.names = FALSE)
+
+dca_colours <- c(model_colours, "Treat all" = "grey45", "Treat none" = "black")
+dca_lines   <- c(setNames(rep("solid", length(model_names)), model_names),
+                 "Treat all" = "dashed", "Treat none" = "dotted")
+
+p_dca <- ggplot(dca_long, aes(x = threshold, y = net_benefit, color = Strategy, linetype = Strategy)) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = dca_colours) +
+  scale_linetype_manual(values = dca_lines) +
+  scale_x_continuous(breaks = seq(0, 1, by = 0.1), labels = scales::percent_format(accuracy = 1)) +
+  coord_cartesian(ylim = c(-0.05, prev_all + 0.02)) +
+  labs(title    = "Decision Curve Analysis",
+       subtitle = "Net benefit of identifying hesitant parents; out-of-fold predictions averaged over 3 repeats",
+       x = "Threshold probability", y = "Net benefit", color = NULL, linetype = NULL) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title    = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
+        plot.subtitle = element_text(size = 10, color = "grey30", margin = ggplot2::margin(b = 12)),
+        legend.position = "bottom", panel.grid.minor = element_blank(),
+        axis.line = element_line(color = "black"))
+p_dca
+ggsave(file.path(main_dir, "decision_curve_full26.png"), p_dca, width = 9, height = 6.5, dpi = 300)
+```
+
+### Net benefit at selected thresholds
+Net benefit is in "net true positives per participant"; multiply by 100 to read it as
+net true positives per 100 participants (with false positives already traded off at the
+threshold's harm:benefit weight). The last column names the strategy with the highest
+net benefit.
+
+```{r main-dca-table, results="asis"}
+dca_pick <- intersect(round(seq(0.10, 0.70, by = 0.10), 2), round(dca_thresholds, 2))
+
+dca_table <- dca_long %>%
+  mutate(threshold = round(threshold, 2)) %>%
+  filter(threshold %in% dca_pick) %>%
+  pivot_wider(names_from = Strategy, values_from = net_benefit)
+
+strategy_cols <- c(model_names, "Treat all", "Treat none")
+dca_table$`Best strategy` <- strategy_cols[max.col(as.matrix(dca_table[, strategy_cols]),
+                                                   ties.method = "first")]
+
+dca_table <- dca_table %>%
+  mutate(across(all_of(c(model_names, "Treat all", "Treat none")), ~ round(.x, 3)),
+         threshold = scales::percent(threshold, accuracy = 1)) %>%
+  rename(`Threshold probability` = threshold)
+
+write.csv(dca_table, file.path(main_dir, "decision_curve_selected_thresholds.csv"), row.names = FALSE)
+show_table(dca_table)
+```
+
+## SHAP EXPLAINABILITY (XGBoost, outer-fold out-of-fold contributions)
+
+Every SHAP value comes from an XGBoost model that did **not** see that participant
+during fitting (the outer fold's model). Because the three repeats use different
+outer partitions, each participant has three SHAP vectors; these are stacked
+(3 x 1,156 rows). The mean absolute SHAP shown in the bar plot is therefore exactly
+the average, across repeats, of the repeat-specific mean |SHAP|. The beeswarm and
+dependence plots show all stacked points (so each participant appears up to three
+times, with slightly different SHAP values reflecting model instability).
+
+```{r main-shap-prep}
+shap_imp_main <- summarise_shap(main_cv$shap_values, outer_repeats)
+write.csv(shap_imp_main, file.path(main_dir, "xgb_shap_importance_summary.csv"), row.names = FALSE)
+
+shap_wide <- main_cv$shap_values %>%
+  dplyr::select(repeat_id, row_id, predictor, shap_value) %>%
+  pivot_wider(names_from = predictor, values_from = shap_value) %>%
+  arrange(repeat_id, row_id)
+
+S_stack <- as.matrix(shap_wide[, full_predictors])
+X_stack <- as.data.frame(data[shap_wide$row_id, full_predictors, drop = FALSE])
+bias_stack <- shap_wide %>%
+  dplyr::select(repeat_id, row_id) %>%
+  left_join(main_cv$shap_bias %>% dplyr::select(repeat_id, row_id, shap_bias),
+            by = c("repeat_id", "row_id")) %>%
+  pull(shap_bias)
+stopifnot(nrow(S_stack) == nrow(X_stack), !anyNA(bias_stack),
+          nrow(S_stack) == outer_repeats * nrow(data))
+
+colnames(S_stack) <- label_predictor(full_predictors)
+colnames(X_stack) <- colnames(S_stack)
+
+sv_main <- shapviz(S_stack, X = X_stack, baseline = mean(bias_stack))
+```
+
+### SHAP global importance (bar)
+```{r main-shap-bar, fig.width=9, fig.height=7}
+p_shap_bar <- sv_importance(sv_main, kind = "bar", max_display = 15) +
+  labs(title = "SHAP Feature Importance (Top 15)",
+       x = "Mean |SHAP value| (log-odds scale)", y = "Predictor") +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), axis.text = element_text(color = "black"))
+p_shap_bar
+ggsave(file.path(main_dir, "shap_importance_bar_full26.png"), p_shap_bar,
+       width = 9, height = 7, dpi = 300)
+```
+
+### SHAP beeswarm summary
+```{r main-shap-beeswarm, fig.width=10, fig.height=7}
+p_shap_bee <- sv_importance(sv_main, kind = "beeswarm", max_display = 12) +
+  labs(title    = "SHAP Beeswarm Impact Distribution",
+       subtitle = "Directional effects of top 12 features on vaccine hesitancy predictions",
+       x = "SHAP Value (Impact on Model output log-odds)") +
+  theme_classic(base_size = 13) +
+  theme(plot.title    = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
+        plot.subtitle = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
+        axis.text.y   = element_text(face = "bold", color = "black"),
+        legend.text   = element_text(size = 9))
+p_shap_bee
+ggsave(file.path(main_dir, "shap_beeswarm_full26.png"), p_shap_bee,
+       width = 10, height = 7, dpi = 300)
+```
+
+For categorical predictors, colour in the beeswarm reflects category coding, not an
+ordered scale.
+
+### SHAP dependence plots
+```{r main-shap-dependence, fig.width=11, fig.height=9}
+v_info <- label_predictor("insufficient_vacc_info")
+v_safe <- label_predictor("thinks_vax_safe")
+v_moh  <- label_predictor("trust_moh")
+v_age  <- label_predictor("age_years")
+stopifnot(all(c(v_info, v_safe, v_moh, v_age) %in% colnames(sv_main$X)))
+
+p1 <- sv_dependence(sv_main, v = v_info, color_var = v_moh) +
+  labs(y = "SHAP Value", x = "Insufficient Information Status") +
+  theme_classic(base_size = 11) + theme(axis.text.x = element_text(face = "bold"))
+p2 <- sv_dependence(sv_main, v = v_safe, color_var = v_info) +
+  labs(y = "SHAP Value", x = "Perceived Safety Status") +
+  theme_classic(base_size = 11) + theme(axis.text.x = element_text(face = "bold"))
+p3 <- sv_dependence(sv_main, v = v_moh, color_var = v_info) +
+  labs(y = "SHAP Value", x = "Trust in MoH Status") +
+  theme_classic(base_size = 11) + theme(axis.text.x = element_text(face = "bold"))
+p4 <- sv_dependence(sv_main, v = v_age, color_var = v_moh) +
+  labs(y = "SHAP Value", x = "Age (Years)") + theme_classic(base_size = 11)
+
+p_shap_dep <- ((p1 | p2) / (p3 | p4)) +
+  plot_annotation(
+    title    = "SHAP Partial Dependence Profiling",
+    subtitle = "Granular tracking of specific public health attributes against vaccine hesitancy risk",
+    theme    = theme(plot.title    = element_text(face = "bold", size = 16, margin = ggplot2::margin(b = 4)),
+                     plot.subtitle = element_text(size = 11, color = "grey30")))
+p_shap_dep
+ggsave(file.path(main_dir, "shap_dependence_full26.png"), p_shap_dep,
+       width = 11, height = 9, dpi = 300)
+```
+
+### Waterfall plots
+The most and least hesitant participants are chosen from repeat 1's out-of-fold
+XGBoost probabilities. Each waterfall uses that participant's own outer-fold model
+baseline, so it reconstructs that model's raw log-odds prediction exactly.
+
+```{r main-shap-waterfall, fig.width=9, fig.height=6}
+xgb_rep1 <- pred_main %>% filter(model == "XGBoost", repeat_id == 1L)
+i_high <- xgb_rep1$row_id[which.max(xgb_rep1$probability_yes)]
+i_low  <- xgb_rep1$row_id[which.min(xgb_rep1$probability_yes)]
+
+sv_one <- function(pid, rep_id = 1L) {
+  k <- which(shap_wide$repeat_id == rep_id & shap_wide$row_id == pid)
+  stopifnot(length(k) == 1L)
+  shapviz(S_stack[k, , drop = FALSE], X = X_stack[k, , drop = FALSE],
+          baseline = bias_stack[k])
+}
+
+sv_waterfall(sv_one(i_high), row_id = 1) + labs(title = paste("Most Hesitant (participant row:", i_high, ")"))
+sv_waterfall(sv_one(i_low),  row_id = 1) + labs(title = paste("Least Hesitant (participant row:", i_low, ")"))
+```
+
+## SUBGROUP FAIRNESS / PERFORMANCE: LOGISTIC REGRESSION
+
+Subgroup performance uses the logistic-regression out-of-fold predictions. Metrics
+are computed within each repeat and averaged. Subgroup AUC intervals are percentile
+intervals from 500 stratified participant-level bootstraps of the saved predictions.
+**These are conditional on the fitted models** (refitting the whole pipeline within
+each subgroup is not feasible at these sample sizes), so they are narrower than the
+refit-bootstrap intervals above and should be read as descriptive.
+
+```{r main-subgroup-functions}
+subgroup_cv_performance <- function(pred_model, dat, group_var, min_n = 20,
+                                    B = 500L, seed = 777L) {
+  grp <- as.character(dat[[group_var]])[pred_model$row_id]
+  d <- pred_model; d$group <- grp
+  out <- lapply(sort(unique(grp)), function(g) {
+    dg  <- d[d$group == g, ]
+    ids <- unique(dg$row_id)
+    y_id <- dg$observed[match(ids, dg$row_id)]
+    n_g <- length(ids); n_ev <- sum(y_id == "Yes")
+    row <- data.frame(Stratifier = group_var, Subgroup = g, N = n_g, N_events = n_ev,
+                      Event_rate = round(n_ev / n_g, 3), AUC = NA_character_,
+                      Cal_Intercept = NA_real_, Cal_Slope = NA_real_, Brier = NA_real_,
+                      Flag = "", stringsAsFactors = FALSE)
     if (n_g < min_n) {
       row$Flag <- paste0("n < ", min_n, " -- AUC/calibration unstable, omitted")
       return(row)
     }
-    if (n_events == 0 || n_events == n_g) {
+    reps <- split(dg, dg$repeat_id)
+    per_rep <- do.call(rbind, lapply(reps, function(x)
+      calculate_repeat_metrics(x$observed, x$probability_yes, x$predicted)))
+    if (n_ev == 0 || n_ev == n_g) {
       row$Flag  <- "single outcome class in subgroup -- AUC/calibration undefined"
-      row$Brier <- round(brier_score(p_g, y_g), 4)
+      row$Brier <- round(mean(per_rep[, "Brier"]), 4)
       return(row)
     }
-
-    # --- Discrimination: AUC with DeLong CI ---
-    roc_g  <- roc(y_g, p_g, quiet = TRUE)
-    auc_g  <- as.numeric(auc(roc_g))
-    auc_ci <- as.numeric(ci.auc(roc_g, method = "delong"))
-    row$AUC <- sprintf("%.3f (%.3f - %.3f)", auc_g, auc_ci[1], auc_ci[3])
-
-    # --- Calibration: intercept & slope
-    p_clip  <- pmin(pmax(p_g, eps), 1 - eps)
-    logit_p <- log(p_clip / (1 - p_clip))
-
-    slope_fit <- tryCatch(glm(y_g ~ logit_p, family = binomial), error = function(e) NULL)
-    if (!is.null(slope_fit)) {
-      slope_est <- coef(slope_fit)["logit_p"]
-      slope_ci  <- tryCatch(confint.default(slope_fit)["logit_p", ],
-                             error = function(e) c(NA, NA))
-      row$Cal_Slope <- sprintf("%.3f (%.3f - %.3f)", slope_est, slope_ci[1], slope_ci[2])
-    }
-
-    intercept_fit <- tryCatch(glm(y_g ~ offset(logit_p), family = binomial), error = function(e) NULL)
-    if (!is.null(intercept_fit)) {
-      intercept_est <- coef(intercept_fit)["(Intercept)"]
-      intercept_ci  <- tryCatch(confint.default(intercept_fit)["(Intercept)", ],
-                                 error = function(e) c(NA, NA))
-      row$Cal_Intercept <- sprintf("%.3f (%.3f - %.3f)", intercept_est, intercept_ci[1], intercept_ci[2])
-    }
-
-    row$Brier <- round(brier_score(p_g, y_g), 4)
+    m <- colMeans(per_rep, na.rm = TRUE)
+    ids_y <- ids[y_id == "Yes"]; ids_n <- ids[y_id == "No"]
+    set.seed(seed)
+    boot_auc <- replicate(B, {
+      s <- c(ids_y[sample.int(length(ids_y), replace = TRUE)],
+             ids_n[sample.int(length(ids_n), replace = TRUE)])
+      mult <- tabulate(match(s, ids), nbins = length(ids))
+      mean(vapply(reps, function(x) {
+        idx <- rep.int(seq_len(nrow(x)), times = mult[match(x$row_id, ids)])
+        calculate_auc(x$observed[idx], x$probability_yes[idx])
+      }, numeric(1)), na.rm = TRUE)
+    })
+    q <- quantile(boot_auc, c(0.025, 0.975), names = FALSE, na.rm = TRUE)
+    row$AUC           <- sprintf("%.3f (%.3f - %.3f)", m["AUC"], q[1], q[2])
+    row$Cal_Intercept <- round(unname(m["calibration_intercept"]), 3)
+    row$Cal_Slope     <- round(unname(m["calibration_slope"]), 3)
+    row$Brier         <- round(unname(m["Brier"]), 4)
     row
   })
-
   dplyr::bind_rows(out)
+}
+
+calibration_by_group <- function(pred_model, dat, group_var, bins = 5, min_n = 20) {
+  d <- pred_model
+  d$Subgroup <- as.character(dat[[group_var]])[d$row_id]
+  keep <- d %>% distinct(row_id, Subgroup) %>% count(Subgroup) %>% filter(n >= min_n) %>% pull(Subgroup)
+  d <- d %>% filter(Subgroup %in% keep)
+  calibration_curve_cv(d, bins = bins, by = "Subgroup") %>% mutate(Stratifier = group_var)
 }
 ```
 
-### Stratify by sex (`gender`)
-```{r}
-subgroup_sex <- subgroup_performance(
-  probs         = test_prob,
-  actual_binary = y_test_num,
-  group         = test_data$gender,
-  model_name    = "Logistic Regression",
-  min_n         = 20
-)
+```{r main-subgroup-run, results="asis"}
+pred_lr_main <- pred_main %>% filter(model == "Logistic regression")
 
-cat("\n--- Logistic Regression: performance by sex (gender) ---\n")
-print(subgroup_sex, row.names = FALSE)
-```
+# Lookup instead of recode(): car (loaded above) masks dplyr::recode()
+stratifier_labels <- c(gender = "Sex", education = "Education", health_area = "Health area")
 
-### Stratify by education
-```{r}
-subgroup_education <- subgroup_performance(
-  probs         = test_prob,
-  actual_binary = y_test_num,
-  group         = test_data$education,
-  model_name    = "Logistic Regression",
-  min_n         = 20
-)
-
-cat("\n--- Logistic Regression: performance by education ---\n")
-print(subgroup_education, row.names = FALSE)
-```
-
-### Stratify by health area (additional demographic variable)
-```{r}
-subgroup_health_area <- subgroup_performance(
-  probs         = test_prob,
-  actual_binary = y_test_num,
-  group         = test_data$health_area,
-  model_name    = "Logistic Regression",
-  min_n         = 20
-)
-
-cat("\n--- Logistic Regression: performance by health area ---\n")
-print(subgroup_health_area, row.names = FALSE)
-```
-
-### Combined subgroup fairness table
-```{r}
-fairness_table <- dplyr::bind_rows(
-  subgroup_sex         %>% dplyr::mutate(Stratifier = "Sex"),
-  subgroup_education   %>% dplyr::mutate(Stratifier = "Education"),
-  subgroup_health_area %>% dplyr::mutate(Stratifier = "Health area")
+fairness_table <- bind_rows(
+  subgroup_cv_performance(pred_lr_main, data, "gender"),
+  subgroup_cv_performance(pred_lr_main, data, "education"),
+  subgroup_cv_performance(pred_lr_main, data, "health_area")
 ) %>%
-  dplyr::select(Stratifier, Subgroup, N, N_events, Event_rate,
-                AUC, Cal_Intercept, Cal_Slope, Brier, Flag)
+  mutate(Stratifier = unname(stratifier_labels[Stratifier]))
 
-print(fairness_table, row.names = FALSE)
-# write.csv(fairness_table, "logistic_regression_subgroup_fairness.csv", row.names = FALSE)
+write.csv(fairness_table, file.path(main_dir, "logistic_regression_subgroup_performance.csv"),
+          row.names = FALSE)
+show_table(fairness_table)
 ```
 
 ### Reliability diagrams by subgroup (sex and education)
-```{r}
-cal_by_group <- function(probs, actual_binary, group, bins = 5, min_n = 20) {
-  df <- data.frame(prob = probs, actual = actual_binary, group = group)
-  df <- df[!is.na(df$group), ]
-  groups <- unique(as.character(df$group))
+```{r main-subgroup-calibration, fig.width=10, fig.height=5}
+cal_subgroups <- bind_rows(
+  calibration_by_group(pred_lr_main, data, "gender"),
+  calibration_by_group(pred_lr_main, data, "education")
+) %>%
+  mutate(Stratifier = unname(stratifier_labels[Stratifier]))
 
-  out <- lapply(groups, function(g) {
-    sub <- df[df$group == g, ]
-    if (nrow(sub) < min_n) return(NULL)  # too few observations to bin meaningfully
-    calibration_data(sub$prob, sub$actual, bins = bins) %>%
-      dplyr::mutate(Subgroup = g)
-  })
-  dplyr::bind_rows(out)
-}
-
-cal_sex <- cal_by_group(test_prob, y_test_num, test_data$gender) %>%
-  dplyr::mutate(Stratifier = "Sex")
-cal_edu <- cal_by_group(test_prob, y_test_num, test_data$education) %>%
-  dplyr::mutate(Stratifier = "Education")
-
-cal_subgroups <- dplyr::bind_rows(cal_sex, cal_edu)
-
-ggplot(cal_subgroups, aes(x = mean_predicted, y = observed_prop, color = Subgroup)) +
+p_cal_sub <- ggplot(cal_subgroups, aes(x = mean_predicted, y = observed_prop, color = Subgroup)) +
   geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey50") +
   geom_line(linewidth = 0.7) +
   geom_point(size = 2) +
   geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.02, alpha = 0.5) +
   facet_wrap(~ Stratifier) +
-  scale_x_continuous(limits = c(0, 1)) +
-  scale_y_continuous(limits = c(0, 1)) +
-  labs(
-    title    = "Logistic Regression: Calibration by Subgroup",
-    subtitle = "Mean predicted probability vs. observed proportion, by demographic subgroup (test set)",
-    x        = "Mean Predicted Probability",
-    y        = "Observed Proportion (Hesitant)",
-    color    = "Subgroup"
-  ) +
+  scale_x_continuous(limits = c(0, 1)) + scale_y_continuous(limits = c(0, 1)) +
+  labs(title    = "Logistic Regression: Calibration by Subgroup",
+       subtitle = "Mean predicted probability vs. observed proportion, by demographic subgroup (out-of-fold)",
+       x = "Mean Predicted Probability", y = "Observed Proportion (Hesitant)", color = "Subgroup") +
   theme_minimal(base_size = 12) +
-  theme(
-    plot.title       = element_text(face = "bold", size = 14),
-    plot.subtitle    = element_text(size = 10, color = "grey30"),
-    strip.text       = element_text(face = "bold"),
-    panel.grid.minor = element_blank()
-  )
+  theme(plot.title = element_text(face = "bold", size = 14),
+        plot.subtitle = element_text(size = 10, color = "grey30"),
+        strip.text = element_text(face = "bold"), panel.grid.minor = element_blank())
+p_cal_sub
+ggsave(file.path(main_dir, "calibration_by_subgroup_lr.png"), p_cal_sub,
+       width = 10, height = 5, dpi = 300)
 ```
 
+## LOGISTIC REGRESSION ODDS RATIOS (descriptive, full cohort)
 
-## COMPUTATIONAL ENVIRONMENT
+Predictive performance of logistic regression is reported above from the nested CV.
+For interpretation, the same 26-predictor model is also fitted once on the full
+cohort to report adjusted odds ratios. These estimates describe association; they
+are not used to estimate predictive performance. Reference categories are fixed
+a priori (as in the original analysis) and applied only to this descriptive model.
+
+```{r main-odds-ratios}
+requested_ref <- c(
+  thinks_vax_safe = "Safe", concern_adverse_rx = "No", trust_moh = "Yes",
+  trust_vax_comps = "Yes", insufficient_vacc_info = "No", leaders_support_vax = "Yes",
+  other_parents_vax = "Yes", heard_of_cc = "Yes", heard_of_hpv = "Yes",
+  knows_where_get_hpvvax = "Yes", knows_cc_vax_exist = "Yes", child_vax_others = "Yes",
+  child_recommended_vax = "Yes", parent_vax_any = "Yes", chronic_d = "No",
+  knows_cc_case = "No", gender = "Male", gender_child = "Male",
+  marital_status = "Married/Cohabiting", health_area = "Molyko",
+  employment_status = "Employed (nonmanual)", education = "Tertiary",
+  h_income = "50 - <100", religion = "Pentecostal"
+)
+
+data_or <- data
+for (v in names(requested_ref)) {
+  if (v %in% names(data_or) && requested_ref[[v]] %in% levels(data_or[[v]])) {
+    data_or[[v]] <- stats::relevel(data_or[[v]], ref = requested_ref[[v]])
+  }
+}
+ref_ok <- vapply(names(requested_ref), function(v)
+  v %in% names(data_or) && identical(levels(data_or[[v]])[1], requested_ref[[v]]), logical(1))
+if (!all(ref_ok)) {
+  warning("Requested reference level was NOT applied for: ",
+          paste(names(ref_ok)[!ref_ok], collapse = ", "))
+}
+
+logit_formula <- reformulate(full_predictors, response = "hesitancy")
+final_model   <- glm(logit_formula, data = data_or, family = binomial)
+summary(final_model)
+
+# Profile-likelihood CIs for the ML fit, computed once and reused below
+# (also used by the Firth sensitivity comparison).
+pl_ci <- confint(final_model)
+```
+
+### Check for separation / quasi-complete separation
+```{r main-separation}
+factor_preds <- full_predictors[vapply(data_or[, full_predictors], is.factor, logical(1))]
+separation_flags <- character(0)
+for (v in factor_preds) {
+  tab <- data_or %>%
+    dplyr::count(.data[[v]], hesitancy) %>%
+    tidyr::pivot_wider(names_from = hesitancy, values_from = n, values_fill = 0) %>%
+    dplyr::mutate(rate_hesitant = round(Yes / (Yes + No), 3))
+  if (any(tab$rate_hesitant <= 0.05 | tab$rate_hesitant >= 0.95, na.rm = TRUE)) {
+    separation_flags <- c(separation_flags, v)
+    cat("\nVariable:", v, " <-- FLAGGED: extreme prevalence difference\n"); print(tab)
+  }
+}
+cat("Variables flagged for possible quasi-separation:",
+    if (length(separation_flags)) paste(separation_flags, collapse = ", ") else "none", "\n")
+
+cat("\n--- Formal diagnostic: detectseparation::detect_separation() ---\n")
+print(glm(logit_formula, data = data_or, family = binomial, method = "detect_separation"))
+```
+
+### Sensitivity analysis: Firth penalised logistic regression
+
+If separation or sparse cells are present, maximum-likelihood estimates can be biased
+away from the null or unstable. Firth's penalised likelihood removes the first-order
+small-sample bias and gives finite estimates even under (quasi-)complete separation.
+The same 26-predictor model, with the same reference levels, is refitted with Firth
+penalisation (profile penalised-likelihood confidence intervals) and compared with the
+maximum-likelihood odds ratios. If the two agree, the odds ratios are not driven by
+sparse data. This is a sensitivity analysis of the descriptive odds ratios only; the
+predictive models in the nested cross-validation are unaffected.
+
+```{r main-firth-fit}
+firth_fit <- logistf::logistf(logit_formula, data = data_or, pl = TRUE,
+                              control = logistf::logistf.control(maxit = 200))
+cat("Firth fit: n =", firth_fit$n, "| coefficients =", length(firth_fit$coefficients), "\n")
+cat("Convergence criteria:\n"); print(firth_fit$conv)
+
+# Align by coefficient name; both fits use the same model matrix.
+b_ml <- coef(final_model)[names(coef(final_model)) != "(Intercept)"]
+f_names <- names(firth_fit$coefficients)
+stopifnot("Firth and ML coefficient names differ" = all(names(b_ml) %in% f_names))
+
+f_coef <- setNames(as.numeric(firth_fit$coefficients), f_names)
+f_lo   <- setNames(as.numeric(firth_fit$ci.lower),     f_names)
+f_hi   <- setNames(as.numeric(firth_fit$ci.upper),     f_names)
+f_p    <- setNames(as.numeric(firth_fit$prob),         f_names)
+```
+
+```{r main-firth-compare}
+firth_compare <- tibble(
+  Variable = names(b_ml),
+  OR_ML    = exp(b_ml),
+  ML_lo    = exp(pl_ci[names(b_ml), 1]),
+  ML_hi    = exp(pl_ci[names(b_ml), 2]),
+  OR_Firth = exp(f_coef[names(b_ml)]),
+  F_lo     = exp(f_lo[names(b_ml)]),
+  F_hi     = exp(f_hi[names(b_ml)]),
+  P_Firth  = f_p[names(b_ml)]
+) %>%
+  mutate(
+    Predictor        = relabel_vars(Variable),
+    pct_change_OR    = 100 * (OR_Firth / OR_ML - 1),
+    ML_excludes_1    = ML_lo > 1 | ML_hi < 1,
+    Firth_excludes_1 = F_lo > 1 | F_hi < 1,
+    direction_changes = sign(log(OR_ML)) != sign(log(OR_Firth)),
+    inference_changes = ML_excludes_1 != Firth_excludes_1
+  )
+
+cat("Coefficients compared:", nrow(firth_compare), "\n")
+cat("Median absolute % change in OR (Firth vs ML):",
+    round(median(abs(firth_compare$pct_change_OR), na.rm = TRUE), 1), "%\n")
+cat("Largest absolute % change in OR:",
+    round(max(abs(firth_compare$pct_change_OR), na.rm = TRUE), 1), "%\n")
+cat("Coefficients whose direction of effect changes:", sum(firth_compare$direction_changes, na.rm = TRUE), "\n")
+cat("Coefficients whose CI-excludes-1 conclusion changes:", sum(firth_compare$inference_changes, na.rm = TRUE), "\n")
+cat("Spearman correlation of log-ORs (ML vs Firth):",
+    round(cor(log(firth_compare$OR_ML), log(firth_compare$OR_Firth), method = "spearman"), 4), "\n")
+
+firth_table <- firth_compare %>%
+  arrange(desc(abs(pct_change_OR))) %>%
+  transmute(
+    Predictor,
+    `OR, maximum likelihood (95% CI)` =
+      sprintf("%.3f (%.3f - %.3f)", OR_ML, ML_lo, ML_hi),
+    `OR, Firth (95% CI)` =
+      sprintf("%.3f (%.3f - %.3f)", OR_Firth, F_lo, F_hi),
+    `Change in OR (%)` = round(pct_change_OR, 1),
+    `Firth p-value` = ifelse(P_Firth < 0.001, "< 0.001", as.character(round(P_Firth, 3))),
+    `Conclusion changes` = ifelse(inference_changes | direction_changes, "Yes", "No")
+  )
+
+write.csv(firth_table, file.path(main_dir, "logistic_regression_firth_sensitivity.csv"),
+          row.names = FALSE)
+```
+
+```{r main-firth-table, results="asis"}
+show_table(firth_table)
+```
+
+Rows are ordered by the size of the change. "Conclusion changes" is "Yes" when
+the direction of the estimate flips or when one method's 95% interval excludes 1 and the
+other's does not. Report the Firth estimates alongside, or in place of, the
+maximum-likelihood odds ratios if the two differ materially.
+
+### Odds ratios (profile-likelihood CI and likelihood-ratio p-values)
+```{r main-or-table, results="asis"}
+mm_assign   <- attr(model.matrix(final_model), "assign")
+term_labels <- attr(terms(final_model), "term.labels")
+coef_to_term <- setNames(c("(Intercept)", term_labels)[mm_assign + 1], names(coef(final_model)))
+
+pl_anova   <- car::Anova(final_model, type = "II", test.statistic = "LR")
+term_pvals <- setNames(pl_anova$`Pr(>Chisq)`, rownames(pl_anova))
+
+lr_summary_pl <- data.frame(
+  Variable = rownames(pl_ci),
+  Estimate = coef(final_model)[rownames(pl_ci)],
+  OR       = exp(coef(final_model)[rownames(pl_ci)]),
+  Lower_CI = exp(pl_ci[, 1]),
+  Upper_CI = exp(pl_ci[, 2]),
+  Term     = coef_to_term[rownames(pl_ci)]
+) %>%
+  filter(Variable != "(Intercept)") %>%
+  mutate(P_Value = term_pvals[Term], Predictor = relabel_vars(Variable))
+
+final_table_pl <- lr_summary_pl %>%
+  mutate(`OR (95% CI, profile likelihood)` =
+           paste0(round(OR, 3), " (", round(Lower_CI, 3), " - ", round(Upper_CI, 3), ")"),
+         `LR-test p-value` = ifelse(P_Value < 0.001, "< 0.001", as.character(round(P_Value, 3)))) %>%
+  arrange(desc(OR)) %>%
+  dplyr::select(Predictor, `OR (95% CI, profile likelihood)`, `LR-test p-value`)
+
+write.csv(final_table_pl, file.path(main_dir, "logistic_regression_odds_ratios_profile_likelihood.csv"),
+          row.names = FALSE)
+show_table(final_table_pl)
+```
+
+# PART 4. SUPPLEMENTARY ANALYSIS: REDUCED PREDICTOR SET (19 PREDICTORS)
+
+This analysis removes the seven contemporaneous attitude / confidence / trust /
+social-norm items (perceived vaccine safety, concern about adverse reactions, trust
+in the Ministry of Health, trust in vaccine companies, insufficient vaccine
+information, perceived leader support, and other parents vaccinating). It is
+reported in the supplementary file and addressed in the Discussion. It is run
+independently of the main analysis, with the same nested-CV design and the same
+three algorithms, and only **model performance metrics** and **variable importance**
+are reported.
+
+```{r supp-predictors}
+cat("Excluded from the reduced set (", length(reduced_exclusions), "):\n", sep = "")
+print(reduced_exclusions)
+cat("\nReduced predictors (", length(reduced_predictors), "):\n", sep = "")
+print(reduced_predictors)
+```
+
+## Run repeated nested cross-validation (reduced set)
+
+```{r supp-run}
+supp_cv <- run_nested_cv(
+  set_name = "reduced_19", set_index = 2L, predictors = reduced_predictors, data = data,
+  out_dir = supp_dir, outer_k = outer_k, outer_repeats = outer_repeats,
+  inner_k = inner_k, model_names = model_names, force = force_rerun
+)
+pred_supp <- supp_cv$predictions
+cat("Max SHAP additivity error across all outer folds:",
+    signif(max(supp_cv$shap_diagnostics$max_additivity_error), 3), "\n")
+```
+
+## Model performance metrics (reduced set)
+
+Mean across the three outer-CV repeats, with 95% intervals from the same
+full-pipeline refit bootstrap used in the main analysis (run independently on the
+19-predictor set).
+
+```{r supp-performance}
+pt_supp <- point_estimates_cv(pred_supp)
+
+boot_supp <- refit_bootstrap_ci(
+  point_summary = pt_supp$summary, set_name = "reduced_19", set_index = 2L,
+  predictors = reduced_predictors, data = data,
+  rep_dir = file.path(supp_dir, "refit_bootstrap"), B = boot_B, seed = boot_seed,
+  n_cores = boot_cores, outer_k = outer_k, inner_k = inner_k,
+  boot_outer_repeats = boot_outer_repeats, model_names = model_names, force = force_rerun
+)
+
+perf_supp <- format_metric_table(boot_supp$summary, metrics = metric_names)
+
+write.csv(boot_supp$summary, file.path(supp_dir, "all_metrics_refit_bootstrap_95CIs.csv"),
+          row.names = FALSE)
+write.csv(pt_supp$point_by_repeat, file.path(supp_dir, "point_estimates_by_repeat.csv"),
+          row.names = FALSE)
+write.csv(perf_supp, file.path(supp_dir, "performance_table_reduced19.csv"), row.names = FALSE)
+```
+
+```{r supp-performance-table, results="asis"}
+show_table(perf_supp)
+```
+
+## Variable importance (reduced set)
+
+Mean absolute SHAP value of the XGBoost models, computed on held-out outer folds
+and averaged over the three repeats. Error bars are the SD across repeats.
+
+```{r supp-importance, fig.width=9, fig.height=6.5, results="asis"}
+shap_imp_supp <- summarise_shap(supp_cv$shap_values, outer_repeats)
+write.csv(shap_imp_supp, file.path(supp_dir, "xgb_shap_importance_summary.csv"), row.names = FALSE)
+
+shap_imp_supp %>%
+  transmute(Rank = overall_rank, Predictor = predictor_label,
+            `Mean absolute SHAP` = round(mean_absolute_shap, 4),
+            `SD across repeats` = round(sd_absolute_shap, 4)) %>%
+  show_table()
+
+imp_plot_supp <- shap_imp_supp %>% slice_head(n = 15)
+
+p_imp_supp <- ggplot(imp_plot_supp,
+                     aes(x = reorder(predictor_label, mean_absolute_shap),
+                         y = mean_absolute_shap, fill = mean_absolute_shap)) +
+  geom_col(width = 0.65, color = "white", linewidth = 0.2) +
+  geom_errorbar(aes(ymin = pmax(mean_absolute_shap - sd_absolute_shap, 0),
+                    ymax = mean_absolute_shap + sd_absolute_shap), width = 0.25) +
+  coord_flip() +
+  scale_fill_viridis(option = "E", direction = -1) +
+  labs(title    = "Variable Importance: XGBoost SHAP (Reduced Predictor Set)",
+       subtitle = "Top 15 of 19 predictors; attitudinal/trust items excluded",
+       x = NULL, y = "Mean |SHAP value| (log-odds scale)") +
+  theme_classic(base_size = 13) +
+  theme(plot.title    = element_text(face = "bold", size = 15, margin = ggplot2::margin(b = 5)),
+        plot.subtitle = element_text(size = 11, color = "grey30", margin = ggplot2::margin(b = 15)),
+        legend.position = "none",
+        panel.grid.major.x = element_line(color = "grey90", linewidth = 0.4),
+        axis.text.y = element_text(face = "bold", color = "black"))
+p_imp_supp
+ggsave(file.path(supp_dir, "shap_importance_reduced19.png"), p_imp_supp,
+       width = 9, height = 6.5, dpi = 300)
+```
+
+# REPRODUCIBILITY
 
 ```{r session-info}
+cat("Run date:", format(Sys.Date()), "\n")
+cat("Complete-case N:", nrow(data), "| Acceptant:", sum(data$hesitancy == "No"),
+    "| Hesitant:", sum(data$hesitancy == "Yes"), "\n")
+cat("Outer CV:", outer_k, "folds x", outer_repeats, "repeats; inner CV:", inner_k,
+    "folds (shared across models)\n")
+cat("Refit bootstrap: B =", boot_B, "| outer repeats per replicate =", boot_outer_repeats,
+    "| seed =", boot_seed, "\n")
+cat("These are internal-validation results, not external validation.\n\n")
 sessionInfo()
 ```

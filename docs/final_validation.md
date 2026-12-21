@@ -1,39 +1,40 @@
 # Final validation record
 
-## Source used for validation
+## Scope
 
-The validation was performed against the knitted R Markdown output supplied with the project. The supplied output package included the analysis source, rendered analysis output, generated figures, and the participant-level CSV used for computation.
+This document records the status of repository-preparation checks. It is not a replacement for the article's Results section and does not reproduce numerical performance estimates.
 
-The participant-level CSV was used only as a validation input and is **not included in the public repository**.
+## Analysis source
 
-## Validated sample structure
+The revised end-to-end analysis is maintained in [`../R/01_replication_analysis.Rmd`](../R/01_replication_analysis.Rmd). The project author has confirmed that this revised analysis corresponds to the accepted manuscript.
 
-The analysis starts with 1,187 observations. After duplicate removal and complete-case analysis, the modelling dataset contains 1,156 observations:
+The earlier pre-review workflow used a different modelling and validation design. It should remain in Git history for provenance, but it is not the authoritative analysis for the accepted article.
 
-- non-hesitant: 615
-- hesitant: 541
+## Cohort consistency checks encoded in the script
 
-The final held-out test set contains 231 observations.
+The R Markdown source checks for:
 
-## Validated test-set performance
+- 1,156 complete-case observations;
+- 615 non-hesitant observations; and
+- 541 hesitant observations.
 
-| Model | AUC | 95% CI | Accuracy | Sensitivity | Specificity | F1 | Brier |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Logistic Regression | 0.869 | 0.824–0.914 | 0.771 | 0.731 | 0.805 | 0.749 | 0.1435 |
-| Random Forest | 0.841 | 0.789–0.893 | 0.775 | 0.713 | 0.829 | 0.748 | 0.1627 |
-| XGBoost | 0.870 | 0.825–0.915 | 0.766 | 0.722 | 0.805 | 0.743 | 0.1482 |
+These checks are embedded in the analysis and are not independently revalidated in this document.
 
-## Validated calibration
+## Repository-preparation changes
 
-| Model | Intercept | Slope |
-|---|---:|---:|
-| Logistic Regression | −0.124 (−0.458 to 0.211) | 1.124 (0.820 to 1.427) |
-| Random Forest | −0.062 (−0.356 to 0.232) | 1.460 (1.084 to 1.837) |
-| XGBoost | −0.089 (−0.397 to 0.218) | 1.438 (1.071 to 1.805) |
+- Updated the analysis input path to `data/HPV_vaccine_hesitancy.csv`.
+- Removed the export of the complete-case participant-level dataset.
+- Documented that `revision_outputs/` contains local intermediate and participant-level outputs and must not be published.
+- Updated the README and reproducibility documentation to describe the revised nested-CV workflow rather than the superseded holdout workflow.
 
-## Validated pairwise DeLong tests
+## Release checks still to complete
 
-- Logistic Regression vs Random Forest: p = 0.0528
-- Logistic Regression vs XGBoost: p = 0.9650
-- Random Forest vs XGBoost: p = 0.0156
-Before publication of the repository, the final recommended step is to run the R Markdown from a clean local R environment with the authorised dataset and capture the exact package environment using `renv`.
+When the accepted manuscript and supplementary material are available for review:
+
+1. Compare the reported methods and analysis settings against the source code.
+2. Reconcile manuscript tables and figures with the corresponding generated outputs.
+3. Confirm that the final dependency lockfile reproduces the revised analysis in a clean environment.
+4. Review all files proposed for publication for participant-level or otherwise restricted information.
+5. Add the final journal citation and DOI when assigned.
+
+No participant-level dataset or generated participant-level analysis output should be included in the public repository.

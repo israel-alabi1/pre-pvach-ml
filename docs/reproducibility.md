@@ -1,39 +1,51 @@
 # Reproducibility notes
 
-## Data
+## Analysis source
 
-The participant-level dataset is not public. An authorised local copy is required. The public repository intentionally excludes participant-level data and rendered analysis output.
+The authoritative revised workflow is [`../R/01_replication_analysis.Rmd`](../R/01_replication_analysis.Rmd). It is the end-to-end analysis for the accepted manuscript. The earlier pre-review analysis is retained in the repository's Git history and should not be treated as the final manuscript workflow.
 
-## Randomness
+## Data requirements
 
-The analysis uses fixed seeds for stochastic procedures, including train/test splitting and model-development procedures documented in the R Markdown.
+The participant-level dataset is not public. An authorised local copy is required at `data/HPV_vaccine_hesitancy.csv`. See [`../data/README.md`](../data/README.md).
 
-## Train/test separation
+The R Markdown source checks the expected complete-case cohort size and outcome counts (1,156 total; 615 non-hesitant and 541 hesitant). These checks support consistency of the local analysis input; they do not grant or replace data-access authorisation.
 
-The modelling workflow separates model development from final held-out evaluation. Training-set procedures should not be moved ahead of the train/test split when modifying the analysis.
+## Validation design
 
-## Environment
+The main and supplementary analyses are run independently:
 
-The final validated environment is recorded in [`../renv.lock`](../renv.lock). The analysis was successfully rerun after the lockfile was generated. The recorded R version is 4.5.2, running under AIMS Desktop 2024.1 on `x86_64-pc-linux-gnu`.
+- main analysis: 26 predictors;
+- supplementary analysis: 19 predictors, excluding selected contemporaneous attitude, confidence, trust and social-norm items.
 
-To reconstruct the project environment, install `renv`, open the repository as the working directory, and run:
+The modelling workflow uses logistic regression, random forest and XGBoost. The outer validation uses 5-fold stratified cross-validation repeated 3 times. Within each outer training set, a shared stratified 5-fold inner partition is used for tuning and Youden threshold selection. Outer test folds are not used for tuning, threshold selection or preprocessing.
+
+Uncertainty is assessed using a 500-replicate full-pipeline refit bootstrap. The script also reports calibration, decision-curve, SHAP and exploratory subgroup analyses. Consult the R Markdown source for implementation details and qualifications.
+
+## Randomness and caching
+
+The analysis sets explicit random seeds for stochastic procedures. Nested-CV results and bootstrap replicates are cached under `revision_outputs/` to support resumable execution.
+
+Set `force_rerun <- TRUE` in the configuration chunk to ignore cached nested-CV results and refit. The full workflow is computationally intensive.
+
+## Local outputs and data protection
+
+`revision_outputs/` contains generated files, including participant-level predictions, row-level SHAP values and cached model objects. It is excluded from version control. Do not publish this directory or any of its contents without a separate privacy and data-governance review.
+
+The revised source no longer exports the complete-case participant dataset as a CSV.
+
+## Computational environment
+
+The project uses R and `renv`. Restore the recorded package environment from the repository root:
 
 ```r
 install.packages("renv")
 renv::restore()
 ```
 
-The lockfile records the project package dependency graph and package versions. The original analysis environment details are summarised in [`environment.md`](environment.md).
+The lockfile records R 4.5.2 and the package dependency graph. See [`environment.md`](environment.md).
 
-## Final release validation
+## Remaining verification
 
-The following checks were completed before finalising this repository:
+The project author has confirmed that the revised analysis corresponds to the accepted manuscript. A final line-by-line and numerical comparison against the accepted manuscript and its supplementary materials remains a release check once those documents are available in the working session.
 
-1. The analysis source was reviewed against the validated analysis output.
-2. The reported performance metrics and calibration results were checked against the supplied knitted output.
-3. The random-forest tuning record was corrected to **mtry = 6**, as shown in the validated output.
-4. The computational environment was recorded, including R 4.5.2 and package versions.
-5. `renv.lock` was generated from the analysis environment.
-6. The complete analysis was successfully rerun after generating the lockfile.
-7. Participant-level data and generated rendered output were excluded from the public repository.
-8. The repository contents were reviewed for inclusion of the reproducibility materials and exclusion of restricted data.
+A clean rerun of the revised source after the small repository-preparation edits should also be completed before describing the repository as independently reproduced from a clean environment.

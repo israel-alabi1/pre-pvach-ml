@@ -1,6 +1,6 @@
 cff-version: 1.2.0
-title: "PrePVacH-ML: Reproducible code for predicting parental Human papillomavirus vaccine hesitancy"
-message: "If you use this code, please cite the associated manuscript and this repository."
+title: "PrePVacH-ML: Reproducible analysis code for parental HPV vaccine hesitancy classification"
+message: "If you use this software, please cite the associated article and this repository."
 type: software
 authors:
   - family-names: Alabi
@@ -18,11 +18,10 @@ keywords:
   - HPV
   - human papillomavirus
   - vaccine hesitancy
+  - classification
   - machine learning
-  - predictive modelling
-  - logistic regression
-  - random forest
-  - XGBoost
+  - nested cross-validation
+  - calibration
   - SHAP
   - Cameroon
   - Buea

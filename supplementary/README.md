@@ -1,3 +1,3 @@
 # Supplementary materials
 
-This directory may contain supplementary computational materials associated with the manuscript once they have been reviewed and cleared for public release.
+Add only supplementary materials approved for public release and consistent with the journal's sharing terms. Check that files do not contain participant-level data or restricted information.

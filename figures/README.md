@@ -1,12 +1,3 @@
 # Figures
 
-This directory is reserved for manuscript figures cleared for public release.
-
-Recommended filenames include:
-
-```text
-figure_01_roc_curves.png
-figure_02_calibration.png
-figure_03_shap_beeswarm.png
-```
-
+Only add final manuscript figures that have been reviewed and cleared for public release. Do not copy participant-level plots or figures that disclose small cells or individual-level information without review.
